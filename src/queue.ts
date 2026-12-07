@@ -112,21 +112,27 @@ export async function throttle(origin: string, delay: number, outer: AbortSignal
     // v0.6 (Codex round 9): a held turn ends when the answer has been read. The site's clocks are moved on from
     // THAT moment (conservative: spacing counts from completion, not from the start), before the lease is given
     // back, so time spent signing, resolving and connecting never eats the next request's spacing.
-    if (hold && admittedMs > 0) {
-      const t = Date.now();
-      const d = Math.max(admittedMs, delayOf.get(origin) ?? 0); // a Crawl-delay learned meanwhile counts too
-      lastHit.set(origin, t);
-      nextOk.set(origin, Math.max(nextOk.get(origin) ?? 0, t + d)); // this process's clock (private calls too)
-      const shared = noteCompletion(origin, t, t + d); // other processes too
-      if (visit?.requests === 1 && (!sharesSpacing() || activeHeld)) visit.pass = { origin, last: t, next: nextOk.get(origin)!, shared };
+    try {
+      if (hold && admittedMs > 0) {
+        const t = Date.now();
+        const d = Math.max(admittedMs, delayOf.get(origin) ?? 0); // a Crawl-delay learned meanwhile counts too
+        lastHit.set(origin, t);
+        nextOk.set(origin, Math.max(nextOk.get(origin) ?? 0, t + d)); // this process's clock (private calls too)
+        const shared = noteCompletion(origin, t, t + d).stamp; // other processes too
+        if (visit?.requests === 1 && (!sharesSpacing() || activeHeld)) visit.pass = { origin, last: t, next: nextOk.get(origin)!, shared };
+      }
+    } finally {
+      try {
+        activeRelease();
+      } finally {
+        release();
+        // Forget the site's queue only once this tail has really settled (every turn before it done), and only
+        // if nobody queued behind it (Codex round 78: a cancelled waiter deleted a queue still in use).
+        void tail.then(() => {
+          if (chains.get(origin) === tail) chains.delete(origin);
+        });
+      }
     }
-    activeRelease();
-    release();
-    // Forget the site's queue only once this tail has really settled (every turn before it done), and only
-    // if nobody queued behind it (Codex round 78: a cancelled waiter deleted a queue still in use).
-    void tail.then(() => {
-      if (chains.get(origin) === tail) chains.delete(origin);
-    });
   };
   let ok = false;
   try {

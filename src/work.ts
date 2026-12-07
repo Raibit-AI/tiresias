@@ -47,8 +47,9 @@ function handleJob(job: Job): Done {
   try {
     switch (job.op) {
       case "parse": {
+        const evidence: { has_script_element?: boolean } = {};
         const parsed =
-          job.kind === "html" ? parseHtml(job.body, job.url, undefined, job.rendered)
+          job.kind === "html" ? parseHtml(job.body, job.url, evidence, job.rendered)
           : job.kind === "json" ? parseJsonText(job.body, job.url)
           : job.kind === "svg" ? parseSvg(job.body, job.url)
           : job.kind === "plain" ? parsePlain(job.body, job.url, job.mode ?? "script")
@@ -65,7 +66,7 @@ function handleJob(job: Job): Done {
                 textChars: job.kind === "html" ? parsed.text_chars : parseHtml(job.body, job.url).text_chars,
               })
             : null;
-        return { result: { parsed, wall } };
+        return { result: { parsed, wall, has_script_element: !job.rendered && evidence.has_script_element === true } };
       }
       case "form_actions": {
         const tree = parseDocument(job.body);
@@ -113,7 +114,7 @@ export async function handleAsync(job: Job): Promise<Done> {
     const { parsePdf } = await import("./pdf.js");
     const parsed = await parsePdf(job.bytes, job.url, job.secrets);
     parsed.language = languageOf(parsed, job.lang); // W-26 (v0.7)
-    return { result: { parsed, wall: null } };
+    return { result: { parsed, wall: null, has_script_element: false } };
   } catch (e) {
     if (e instanceof SecretWithheld) return { error: "secret_withheld" };
     if (e instanceof PdfError) return { error: "pdf", message: e.message };

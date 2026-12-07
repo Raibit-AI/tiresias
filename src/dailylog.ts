@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { HistoryEntry } from "./history.js";
-import { homeDir, isPrivate, listLogs, localDay, pageLog, randomTmp, utcDay, type LogScan } from "./store.js";
+import { syncDirectory, homeDir, isPrivate, listLogs, localDay, pageLog, randomTmp, utcDay, type LogScan } from "./store.js";
 import { jsonBytes } from "./types.js";
 
 const PAGE_BUDGET = 40_000; // same size as history and receipts pages
@@ -250,8 +250,10 @@ export async function exportLog(folder: string, dayText?: string): Promise<{ fil
   // 3. Exclusive temp file inside that folder, written fully (writeFileSync loops until done), then renamed.
   const tmp = randomTmp(file);
   try {
-    fs.writeFileSync(tmp, body, { flag: "wx", mode: 0o600 });
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    try { fs.writeFileSync(fd, body); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     fs.renameSync(tmp, file);
+    syncDirectory(real);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     throw e;

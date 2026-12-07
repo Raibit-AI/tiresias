@@ -40,9 +40,18 @@ function top(blocks: string[], links = 0): Snapshot {
   return { text_chars: 13 + blocks.reduce((n, b) => n + b.length, 0), links, headings: ["(top of page)"], shown: ["(top of page)", ...blocks].join("\n") };
 }
 
+// Named link-cap allowance, derived only from the unchanged historical fixture:
+// link 101 adds its visible marker; link 102 is quiet navigation (list only).
+const capped = fixture.cases.find(c => c.id === "link-cap")!.before;
+assert.equal(capped.links, 100);
+assert.ok(capped.shown.endsWith("[100]x\nLoading."));
+const linkCapAfter = { ...capped, links: capped.links + 2,
+  shown: capped.shown.slice(0, -"[100]x\nLoading.".length) + "[100]x [101]\nLoading." };
+
 // Every unlisted input must stay byte-for-byte the same on all four frozen measures.
 // Finding 1: discarded navigation no longer erases a wrapper containing substantial main content.
 const differences: Record<string, { reason: string; after: Snapshot }> = {
+  "link-cap": { reason: "Link-cap allowance: two additional destinations and exactly one visible marker; extraction and wrapper decisions stay frozen.", after: linkCapAfter },
   "review-1": { reason: "Main content survives unrelated navigation.", after: top([story], 1) },
   // Finding 2: rejected layout descendants no longer dilute their parent's link share.
   "review-2": { reason: "The menu becomes quiet after its small sidebars are rejected.", after: top(["Loading."], 1) },
@@ -111,7 +120,7 @@ test("v1.2: all new wrapper cases pass through the engine, with shell notes, cac
       assert.deepEqual(snapshot(entry.parsed), expected, c.id);
       const shellBefore = shellFixture.cases.find(f => f.id === `wrapper-${c.id}`)!;
       assert.equal(shellBefore.html, c.html, `${c.id}: frozen shell input`);
-      // v1.2 L.1: the capped list of 100 links is useful content, rather than an empty shell.
+      // v1.2 L.1: the link directory is useful content, rather than an empty shell.
       const shell = c.id === "link-cap" ? false : shellBefore.before.shell;
       assert.equal(entry.shell === true, shell, `${c.id}: shell cache flag`);
       assert.equal(out.message?.includes(engine.SHELL_NOTE) ?? false, shell, `${c.id}: shell note`);

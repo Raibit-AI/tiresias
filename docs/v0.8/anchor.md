@@ -92,6 +92,9 @@ SPEC.md. Builds on track 1's `snapshotFingerprint` and `receiptFingerprint` (`sr
   default pools hand out (`*.calendar.opentimestamps.org`, `*.calendar.eternitywall.com`, `*.calendar.catallaxy.com`,
   as the official client allows), `https` only. A 404 means still pending. An answer is merged into the stored proof
   only after it parses whole and every operation is computed.
+  Since 2026-11-24, only a saved record of that URI and message answering with a Bitcoin attestation stops that
+  pair being asked again. The claim is unchecked. A different calendar's claim, wherever it sits in the proof,
+  cannot stand in for this calendar's own reply. A reply without Bitcoin stays pending.
 - **Export**: `receipts prove` writes a standard detached `.ots` file whose file digest is the receipt's fingerprint
   (SHA-256 of the canonical receipt bytes, written next to it), so the official tool checks it:
   `ots verify receipt-<id>.json.ots` (the `.json` next to it). The Merkle path is written in OpenTimestamps
@@ -139,8 +142,30 @@ SPEC.md. Builds on track 1's `snapshotFingerprint` and `receiptFingerprint` (`sr
 `<profile>/anchors/<root>.json`, one per batch (written atomically, 0600, under the store's usual checks): the root,
 the time, the leaves (fingerprint, kind, salt, the day file for a receipt or the id for a snapshot) in tree order, the
 proof from the root (OpenTimestamps bytes, base64), per calendar the outcome, the status and the Bitcoin heights.
-No content, no URLs. Not counted by `max_disk_mb` and not removed by `clear` (the salts are what make old proofs
+No browsing content or browsing URLs. Not counted by `max_disk_mb` and not removed by `clear` (the salts are what make old proofs
 provable; a batch holds no browsing data); the owner can delete the folder.
+
+As of 2026-11-24, version 1 also accepts an optional `calendar_answers` list of `{ uri, message_hex }` pairs.
+It holds at most 256 distinct pairs. A URI has 1 to 1,000 OTS address characters, ASCII letters, digits, dot,
+underscore, hyphen, slash or colon. A message uses lowercase hex for 1 to 4,096 bytes. The same batch shape check
+that guards the other fields refuses malformed, oversized or duplicate answer metadata. These are calendar
+addresses, with no browsing addresses or page content.
+
+An upgrade records a pair only from that address's own direct HTTP 200 reply, after the reply parses and contains
+a Bitcoin attestation, and after the merged proof and batch pass validation. It never reads an answer's identity
+from the merged tree. Requests hold no batch lock. Saving takes the existing batch lock, reads the latest batch,
+unions its recorded pairs with the new ones, validates the merged proof and batch, and saves both together.
+Even when proof bytes do not change, a new answer record is saved. A failed validation, full answer list, held
+lock or save failure before the rename keeps the previous batch and leaves the unsaved answer eligible for
+another request. A save failure after the rename may leave the new batch visible, with its durability uncertain.
+
+A missing field means an empty list. Old batches still within the existing 14 day window are asked again until
+their own answers are recorded. Complete batches at or past that cutoff keep the previous behavior. Batches
+without a Bitcoin claim keep retrying. The allow list, cooldown and request budget still apply. The Bitcoin
+claim stays unchecked. Old readers accept the optional field and new readers accept files without it.
+No batch version change is needed. This field stays in
+the local batch file; CLI reply shapes, proof JSON, `.ots` output, verifier input, signed receipts and snapshots
+keep their existing formats.
 
 ## Deferred to compute-day sweep
 

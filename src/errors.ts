@@ -25,12 +25,15 @@ export class SafetyError extends TiresiasError {
   }
 }
 
+// Diagnostic categories only: never native error messages or host-supplied text.
+export type ConnectionFailure = "certificate" | "dns" | "timeout" | "reset" | "refused" | "unreachable";
 export class FetchError extends TiresiasError {
   readonly kind = "fetch";
   constructor(
     message: string,
     public code: "timeout" | "too_large" | "network" | "too_many_redirects" | "cancelled" | "budget", // budget: W-10 (v0.7), a render's byte budget is spent
     public detail?: string,
+    public connectionFailure?: ConnectionFailure,
   ) {
     super(message);
   }

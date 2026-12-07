@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isOwnerAddress } from "./guardnetwork.js";
 import { releaseLock, stillOwned, takeLock } from "./ownedlock.js";
-import { NOFOLLOW, NONBLOCK, home, ownFile, randomTmp, readOwnedText } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, home, ownFile, randomTmp, readOwnedText } from "./store.js";
 // W-32 (v0.9): readers of a risky setting use the value in force (an unconfirmed loosening is held back).
 import { clamp, inForceConfig, loadRecord } from "./confirm.js";
 import { callContext, type CallContext } from "./context.js";
@@ -395,6 +395,7 @@ export function writeConfig(change: (o: Record<string, unknown>) => void | boole
       // Nobody broke the lock meanwhile (this process was not suspended past its stale age).
       if (!stillOwned(file, token)) throw new ConfigError(busy(file));
       fs.renameSync(tmp, file);
+      syncDirectory(path.dirname(file));
     } catch (e) {
       fs.rmSync(tmp, { force: true });
       throw e;

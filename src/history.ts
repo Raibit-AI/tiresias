@@ -120,7 +120,7 @@ export function bound(e: HistoryEntry): HistoryEntry {
 export function record(e: HistoryEntry): void {
   const out = bound({ v: 1, ...e } as HistoryEntry); // v0.5.1: the record's format version
   const t = Date.parse(out.time);
-  appendLine(`history/${utcDay(Number.isNaN(t) ? Date.now() : t)}.jsonl`, out);
+  appendLine(`history/${utcDay(Number.isNaN(t) ? Date.now() : t)}.jsonl`, out, true);
 }
 
 export async function query(f: { since?: string; site?: string; agent?: string; page?: number }, scan: LogScan = {}): Promise<LogPage<HistoryEntry>> {

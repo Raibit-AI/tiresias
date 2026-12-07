@@ -347,7 +347,7 @@ export async function enforceLimits(now = Date.now()): Promise<void> {
       const r = await clearStore({ limits, now });
       if (r.slips_problem) console.error(`Tiresias storage cleanup: ${r.slips_problem}`);
     }
-    writeJson(path.join(homeDir(), "maintenance.json"), { last: now });
+    writeJson(path.join(homeDir(), "maintenance.json"), { last: now }, false);
   } catch (e) {
     console.error(`Tiresias storage cleanup skipped: ${(e as Error).message}`);
   }

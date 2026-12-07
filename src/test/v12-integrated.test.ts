@@ -4,10 +4,14 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import { Readable, Writable } from "node:stream";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { freshHome, html, neverAsk, serve, text, type TestServer } from "./helper.js";
+
+import { waitForEvent } from "./rendezvous.js";
 
 const root = freshHome();
 process.env.TIRESIAS_ALLOW_PRIVATE = "1";
@@ -51,8 +55,9 @@ function library(home: string, url: string, model = "fake") {
     "ordinary.jsonl": Array.from({ length: 300 }, (_, i) => JSON.stringify({ p: `page-${Math.floor(i / 10)}`, h: `o${i}` })).join("\n") + "\n", "imported.jsonl": "" };
   for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), data, { mode: 0o600 });
 }
-async function endpoint(delay = 0, onClose?: (ended: boolean) => void) {
+async function endpoint(delay = 0, onClose?: (ended: boolean) => void, onRequest?: () => void) {
   return server((req, res) => {
+    onRequest?.();
     res.on("close", () => onClose?.(res.writableEnded));
     const chunks: Buffer[] = []; req.on("data", b => chunks.push(b));
     req.on("end", () => {
@@ -164,7 +169,7 @@ test("integrated 5: aggregate imported bytes are refused before embeddings or re
     } else assert.equal(r.code, 0, r.stderr);
   }
   guard.forgetLibrary();
-  const result = { results, bytes: fs.statSync(path.join(home, "guard", "imported.jsonl")).size, problem: guard.show().problem };
+  const result = { results, bytes: fs.statSync(path.join(home, "guard", `g-${guard.loadLibrary()!.meta.generation}-imported.jsonl`)).size, problem: guard.show().problem };
   assert.deepEqual(before.imports.results.map((r: any) => r.code), [0, 0, 0]);
   assert.deepEqual(results.map(r => r.code), [0, 0, 1]);
   assert.ok(result.bytes <= 64 * 1024 * 1024);
@@ -186,18 +191,58 @@ test("integrated 6: config lock failure preserves the working model and every li
   assert.equal(report.problem, undefined);
 });
 
-test("integrated 7: cached meaning checks obey the engine overall deadline", async () => {
-  let closed!: (ended: boolean) => void;
-  const connection = new Promise<boolean>(resolve => { closed = resolve; });
-  const home = profile("deadline"), emb = await endpoint(120, closed); library(home, emb.url);
-  const site = await page("<h1>H</h1><p>Ordinary catalogue details about weather and garden equipment.</p>");
-  await engine.read(site.url + "/page", {}, { agent: "integrated" });
-  const timeout = AbortSignal.timeout; let active: AbortSignal | undefined;
-  AbortSignal.timeout = (ms: number) => { const s = timeout(ms === 60000 ? 30 : ms); if (ms === 60000) active = s; return s; };
-  let reply;
-  try { reply = await local.localRead(site.url + "/page", { section: 1 }, { agent: "integrated" }, 6000); } finally { AbortSignal.timeout = timeout; }
+test("integrated 7: cached meaning checks obey the engine overall deadline", async t => {
+  const now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const home = profile("deadline"), url = "http://127.0.0.1:1";
+  library(home, url);
+  let requested!: () => void;
+  const request = new Promise<void>(resolve => { requested = resolve; });
+  let embeddingSignal: AbortSignal | undefined, embeddingRequest: Writable | undefined, pageHits = 0;
+  // Exercise the real embedding client and its cancellation wiring without sockets.
+  t.mock.method(http, "request", ((...args: unknown[]) => {
+    if (args[0] instanceof URL) {
+      const options = args[1] as http.RequestOptions;
+      assert.equal((args[0] as URL).pathname, "/v1/embeddings");
+      embeddingSignal = options.signal;
+      embeddingRequest = new Writable({ autoDestroy: false,
+        write(_chunk, _encoding, done) { done(); } });
+      const req = embeddingRequest;
+      const abort = () => req.destroy(new Error("embedding transport aborted"));
+      embeddingSignal!.addEventListener("abort", abort, { once: true });
+      req.once("close", () => embeddingSignal!.removeEventListener("abort", abort));
+      embeddingRequest.once("finish", requested); // hold the response indefinitely
+      return embeddingRequest;
+    }
+    const options = args[0] as http.RequestOptions, callback = args[1] as (res: http.IncomingMessage) => void;
+    const page = options.path === "/page";
+    if (page) pageHits++;
+    const body = page ? "<h1>H</h1><p>Ordinary catalogue details about weather and garden equipment.</p>"
+      : options.path === "/robots.txt" ? "User-agent: *\nAllow: /\n" : "";
+    const req = new Writable({ write(_chunk, _encoding, done) { done(); } });
+    req.once("finish", () => queueMicrotask(() => callback(Object.assign(Readable.from([Buffer.from(body)]),
+      { statusCode: body ? 200 : 404, headers: { "content-type": page ? "text/html" : "text/plain", "cache-control": "max-age=600" } },
+    ) as http.IncomingMessage)));
+    return req;
+  }) as typeof http.request);
+  t.after(() => embeddingRequest?.destroy(new Error("test cleanup")));
+  assert.equal((await engine.read(url + "/page", {}, { agent: "integrated" })).status, "ok");
+  const timeout = AbortSignal.timeout, overall = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 60000 ? overall.signal : timeout(ms));
+  // Neither library loading nor the guard's own embedding timer can expire with real elapsed time.
+  // No tick is performed: only the explicitly fired overall signal can cancel the held request.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = local.localRead(url + "/page", { section: 1 }, { agent: "integrated" }, 6000);
+  await waitForEvent(request, pending, "deadline embedding request");
+  assert.equal(overall.signal.aborted, false, "cache and library loading must finish before expiry");
+  assert.equal(embeddingSignal?.aborted, false);
+  overall.abort(new DOMException("Timed out", "TimeoutError"));
+  // Propagation aborts synchronously. A guard timeout or an eventual reply cannot satisfy this assertion.
+  assert.equal(embeddingSignal?.aborted, true, "the overall deadline must reach the embedding transport");
+  assert.equal(embeddingSignal?.reason, "cancelled");
+  const reply = await pending;
   assert.equal(before.deadline.reply.status, "unchanged"); assert.equal(before.deadline.overall_aborted, true);
-  assert.equal(active?.aborted, true);
-  assert.equal(reply.status, "error"); assert.match(reply.message!, /cancelled/);
-  assert.equal(await connection, false, "the combined deadline aborts the embedding request before it responds");
+  assert.equal(reply.status, "unchanged"); assert.equal(reply.meaning_check, "not run");
+  assert.equal(embeddingRequest?.destroyed, true, "the overall deadline closes the held embedding request");
+  assert.equal(pageHits, 1, "the local read used the primed cache");
 });

@@ -25,6 +25,10 @@ const local = await import("../local.js");
 const guard = await import("../guard.js");
 const client = await import("../guardclient.js");
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js");
+const libraryFile = (name: string) => {
+  const meta = JSON.parse(fs.readFileSync(path.join(home, "guard", "meta.json"), "utf8"));
+  return path.join(home, "guard", meta.layout === "generation" ? `g-${meta.generation}-${name}` : name);
+};
 
 const servers: TestServer[] = [];
 const start = async (h: Parameters<typeof serve>[0]) => {
@@ -246,8 +250,9 @@ test("W-38: guard setup builds the libraries from --ordinary and the starter; sh
   const dir = path.join(home, "guard");
   assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
   for (const f of fs.readdirSync(dir)) assert.equal(fs.statSync(path.join(dir, f)).mode & 0o777, 0o600, f);
-  assert.deepEqual(fs.readdirSync(dir).sort(), ["attacks.f32", "attacks.jsonl", "imported.jsonl", "meta.json", "ordinary.f32", "ordinary.jsonl"]);
-  assert.ok(!fs.readFileSync(path.join(dir, "attacks.jsonl"), "utf8").includes("QUELTRIX"), "attack metadata carries no text");
+  const generation = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8")).generation;
+  assert.deepEqual(fs.readdirSync(dir).sort(), [...["attacks.f32", "attacks.jsonl", "imported.jsonl", "ordinary.f32", "ordinary.jsonl"].map(n => `g-${generation}-${n}`), "meta.json"].sort());
+  assert.ok(!fs.readFileSync(libraryFile("attacks.jsonl"), "utf8").includes("QUELTRIX"), "attack metadata carries no text");
   const show = await cli(["guard", "show"]);
   const s = JSON.parse(show.stdout);
   assert.equal(s.library.attacks.total, starterTexts.length);
@@ -609,7 +614,7 @@ test("W-38: guard import bounds the texts, skips duplicates, refuses a malformed
     guard.clearMemo();
     const out = JSON.stringify(await section());
     assert.doesNotMatch(out, /GLANDROVIX|SPOLVENTA|ferry-tests|ZAXOR/);
-    assert.ok(fs.readFileSync(path.join(home, "guard", "imported.jsonl"), "utf8").includes("GLANDROVIX"), "kept in the store, for a rebuild");
+    assert.ok(fs.readFileSync(libraryFile("imported.jsonl"), "utf8").includes("GLANDROVIX"), "kept in the store, for a rebuild");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -619,7 +624,7 @@ test("W-38: guard import bounds the texts, skips duplicates, refuses a malformed
 
 test("W-38: a library that does not add up, or a guard folder that is a link, fails closed to not run", async () => {
   const dir = path.join(home, "guard");
-  const f32 = path.join(dir, "attacks.f32");
+  const f32 = libraryFile("attacks.f32");
   const original = fs.readFileSync(f32);
   try {
     assert.ok(guard.loadLibrary(), "warm before tampering");
@@ -692,11 +697,12 @@ test("W-38: two folds: every calibration passage is scored once, against the oth
   // Two pages that land in different halves. Page A's passages all have vector u, page B's all w (orthogonal). The
   // one attack is u. Scored against its own page, an A passage would score 1 - 1 = 0; against the other half, 1 - 0.
   let pa = "", pb = "";
-  for (let i = 0; !pa || !pb; i++) {
+  for (let i = 0; i < 1000 && (!pa || !pb); i++) {
     const k = `page-${i}`;
     if (guard.half(k) === 0 && !pa) pa = k;
     if (guard.half(k) === 1 && !pb) pb = k;
   }
+  assert.ok(pa && pb, `calibration halves not found within 1000 keys: pa=${pa}, pb=${pb}`);
   const dim = 8;
   const u = [1, 0, 0, 0, 0, 0, 0, 0], w = [0, 1, 0, 0, 0, 0, 0, 0];
   const pages = [pa, pa, pa, pb, pb];

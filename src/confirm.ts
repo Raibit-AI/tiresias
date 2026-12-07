@@ -18,7 +18,7 @@ import { parseRender } from "./render.js";
 import { ConfigError } from "./errors.js";
 import * as history from "./history.js";
 import { candidates, DEFAULT_PORTS, MAX_CONFIRMED_SITES, MIN_SPACING_S, normalizeSite, parsePortList, parseSiteRule, parseSites } from "./sites.js";
-import { NOFOLLOW, NONBLOCK, home, homeDir, ownFile, randomTmp, readOwnedText } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, home, homeDir, ownFile, randomTmp, readOwnedText } from "./store.js";
 
 export const RECORD = "confirmations.json";
 export const NEVER_ASK = "YES, NEVER ASK AGAIN FOR RISKY SETTINGS";
@@ -233,6 +233,7 @@ function writeRecord(rec: Rec): void {
   fs.closeSync(fd);
   try {
     fs.renameSync(tmp, file);
+    syncDirectory(path.dirname(file));
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     throw e;
@@ -600,8 +601,8 @@ export function notice(now = Date.now(), includeGuard = true): string[] | undefi
       raw = null; // a bad config.json is reported by the calls that use it
     }
     const effective = clamp(raw, rec);
-    // Guard notices belong only to local replies while the check is set, so off restores their former output.
-    const showGuard = includeGuard && !!effective.obj?.guard;
+    // Local replies must also explain a guard held off pending confirmation; off stays quiet.
+    const showGuard = includeGuard && (!!effective.obj?.guard || effective.waiting.some(w => w.setting === "guard"));
     for (const w of effective.waiting.filter((w) => w.setting !== "guard" || showGuard))
       lines.push(`config.json loosens ${w.setting}${w.site ? ` for ${w.site}` : ""}, but that was not confirmed, so it is not in force. To confirm: ${w.command}`);
     for (const e of envNotices(rec, raw)) lines.push(e);

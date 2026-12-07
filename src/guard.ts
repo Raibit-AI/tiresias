@@ -23,7 +23,8 @@
 // attacks.jsonl and ordinary.jsonl, the owner's imported attack texts in imported.jsonl (so a rebuild for another
 // model can embed them again), and meta.json, written last, with each collection's line, which rows belong to which
 // collection, and the sizes and SHA-256 of both vector files. A
-// reader that finds anything that does not add up treats the check as not run; it never fails a read.
+// reader that finds anything that does not add up treats the check as not run; it never fails a read. New
+// generations prefix each backing name with g-<generation>-; meta.json is the single atomic switch.
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -34,7 +35,7 @@ import { GUARD_PHRASE, asking, confirmedWrite, refusal, sq } from "./confirm.js"
 import { LruMap } from "./lru.js";
 import { isOwnerAddress } from "./guardnetwork.js";
 import { NOFOLLOW, NONBLOCK, checkSub, home, ownFile, readBounded, readOwnedText, sessionPrivate, subDir, writeJson } from "./store.js";
-import { EmbedError, MAX_BATCH, MAX_DIM, MAX_INPUT_CHARS, MIN_DIM, classify, embed, embedAll } from "./guardclient.js";
+import { EmbedError, MAX_BATCH, MAX_DIM, MAX_INPUT_CHARS, MIN_DIM, classify, embed, embedForBuild, embedAll } from "./guardclient.js";
 import { releaseLock, stillOwned, takeLock } from "./ownedlock.js";
 
 export const GUARD_DIR = "guard";
@@ -132,6 +133,7 @@ export interface Line {
 export interface Meta {
   v: 2;
   generation: string;
+  layout?: "generation"; // absent in v1.2.0 libraries, whose files have fixed names
   built_at: string; // when setup built it
   updated_at: string; // when it was last changed (setup or import)
   model: string;
@@ -170,6 +172,7 @@ export class LibraryError extends Error {}
 const MAX_META = 1024 * 1024;
 const MAX_VECTORS_BYTES = 512 * 1024 * 1024;
 const MAX_ROWS_BYTES = 64 * 1024 * 1024;
+const MAX_ROW_BYTES = 65_536; // shared by publication, synchronous reads and timed reads
 
 // v1.2 (L.7): guard commands share one owned lock beside the folder, including off. Network work holds no lock:
 // the setting, file stamps and revision are compared again before committing. The revision survives off, so even
@@ -194,11 +197,12 @@ function guardState(): string {
   } catch {
     // Setup can repair a bad setting; its raw value below still participates in the comparison.
   }
-  const stamps = Object.values(F).map((name) => {
+  const names = dir ? fs.readdirSync(dir).filter(n => Object.values(F).includes(n as typeof F[keyof typeof F]) || /^g-[0-9a-f]{16}-/.test(n)).sort() : [];
+  const stamps = names.map((name) => {
     if (!dir) return null;
     try {
       const s = fs.lstatSync(path.join(dir, name));
-      return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs, s.mode];
+      return [name, s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs, s.mode];
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw e;
@@ -276,10 +280,14 @@ function writeGuardFile(name: string, data: Buffer): void {
 
 const jsonl = (rows: unknown[]) => Buffer.from(rows.map((r) => JSON.stringify(r)).join("\n") + (rows.length ? "\n" : ""));
 function readRows<T>(name: string): T[] {
-  const b = readGuardFile(name, MAX_ROWS_BYTES);
+  const b = readGuardFile(libraryName(name, currentStorage()), MAX_ROWS_BYTES);
+  return parseRows<T>(name, b);
+}
+function parseRows<T>(name: string, b: Buffer | null): T[] {
   if (!b) return [];
   const out: T[] = [];
   for (const line of b.toString("utf8").split("\n")) {
+    if (Buffer.byteLength(line) > MAX_ROW_BYTES) throw new LibraryError("The guard library's record is larger than allowed.");
     if (!line.trim()) continue;
     try {
       out.push(JSON.parse(line) as T);
@@ -307,6 +315,7 @@ function parseMeta(b: Buffer): Meta {
     typeof m.attacks.sha256 === "string" && typeof m.ordinary.sha256 === "string" && typeof m.generation === "string" &&
     m.lines && typeof m.lines === "object" && Array.isArray(m.segments);
   if (!ok) throw new LibraryError("guard/meta.json is damaged.");
+  if (m.layout !== undefined && (m.layout !== "generation" || !/^[0-9a-f]{16}$/.test(m.generation))) throw new LibraryError("guard/meta.json is damaged.");
   // The segments must cover every attack row once, in order, and every collection must have a finite line.
   let next = 0;
   for (const s of m.segments) {
@@ -339,47 +348,284 @@ const groupsOf = (segments: [string, number, number][]): Map<string, [number, nu
 // recorded. Every backing file is checked on each use, and any change reloads the library (a long-lived MCP
 // server sees a rebuild or an import without a restart).
 let cached: { key: string; stamp: string; lib: Library } | null = null;
-function stampOf(): { key: string; stamp: string } | null {
+type DataFile = Exclude<keyof typeof F, "meta">;
+const dataKeys = Object.keys(F).filter(k => k !== "meta") as DataFile[];
+type StorageMeta = Pick<Meta, "layout" | "generation">;
+function libraryName(name: string, meta: StorageMeta | null): string {
+  return meta?.layout === "generation" ? `g-${meta.generation}-${name}` : name;
+}
+function libraryFiles(meta: StorageMeta | null): Record<DataFile, string> {
+  return Object.fromEntries(dataKeys.map(k => [k, libraryName(F[k], meta)])) as Record<DataFile, string>;
+}
+function currentStorage(): StorageMeta | null {
+  const b = readGuardFile(F.meta, MAX_META);
+  if (!b) return null;
+  // Setup can rebuild old metadata and damaged vectors while preserving imports. Only the file selector is
+  // needed here; never guess a generation when the selector itself is damaged.
+  let m: StorageMeta;
+  try { m = JSON.parse(b.toString("utf8")) as StorageMeta; } catch { throw new LibraryError("guard/meta.json is damaged."); }
+  if (!m || typeof m !== "object" || (m.layout !== undefined && (m.layout !== "generation" || typeof m.generation !== "string" || !/^[0-9a-f]{16}$/.test(m.generation))))
+    throw new LibraryError("guard/meta.json is damaged.");
+  return m;
+}
+interface LibrarySnapshot {
+  key: string;
+  stamp: string;
+  meta: Meta;
+  fds: Record<DataFile, number>;
+  close(): void;
+}
+// Open all backing files before reading them. A switch may remove their names, but open descriptors keep the
+// old generation whole. If cleanup wins the race to open them, retry with the new metadata.
+class SnapshotOpenError extends LibraryError {
+  constructor(readonly original: unknown) { super(); }
+}
+function openLibrarySnapshot(mb: Buffer): LibrarySnapshot | null {
   const dir = subDir(GUARD_DIR, false);
   if (!dir) return null;
-  const stamps: string[] = [];
-  for (const name of Object.values(F)) {
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(path.join(dir, name));
-    } catch {
-      throw new LibraryError("The guard library is incomplete.");
-    }
-    if (!st.isFile() || (process.getuid && st.uid !== process.getuid())) throw new LibraryError(`guard/${name} is not a plain file owned by you.`);
-    stamps.push(`${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.uid}:${st.gid}:${st.mode}`);
-  }
-  return { key: dir, stamp: stamps.join(";") };
-}
-export function loadLibrary(): Library | null {
-  const s = stampOf();
-  if (!s) return null;
-  if (cached && cached.key === s.key && cached.stamp === s.stamp) return cached.lib;
-  const mb = readGuardFile(F.meta, MAX_META);
-  if (!mb) return null;
   const meta = parseMeta(mb);
-  const a = readGuardFile(F.attacks, MAX_VECTORS_BYTES);
-  const o = readGuardFile(F.ordinary, MAX_VECTORS_BYTES);
-  if (!a || !o) throw new LibraryError("The guard library is incomplete.");
-  if (a.length !== meta.attacks.count * meta.dim * 4 || o.length !== meta.ordinary.count * meta.dim * 4) throw new LibraryError("The guard library's sizes do not match.");
-  if (fileHash(a) !== meta.attacks.sha256 || fileHash(o) !== meta.ordinary.sha256) throw new LibraryError("The guard library's files do not match its record.");
-  const attackRows = readRows<AttackRow>(F.attackRows);
-  const ordinaryRows = readRows<OrdinaryRow>(F.ordinaryRows);
-  const imported = readRows<ImportedRow>(F.imported);
+  const opened: number[] = [];
+  const close = () => { for (const fd of opened) fs.closeSync(fd); };
+  try {
+    const stamps = [mb.toString("utf8")];
+    const fds = {} as Record<DataFile, number>;
+    for (const [k, name] of Object.entries(libraryFiles(meta)) as [DataFile, string][]) {
+      const file = path.join(dir, name);
+      try {
+        const fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);
+        opened.push(fd);
+        ownFile(fd, file);
+        const st = fs.fstatSync(fd);
+        if (st.size > (k === "attacks" || k === "ordinary" ? MAX_VECTORS_BYTES : MAX_ROWS_BYTES)) throw new LibraryError(`guard/${name} is larger than allowed.`);
+        fds[k] = fd;
+        stamps.push(`${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.uid}:${st.gid}:${st.mode}`);
+      } catch (e) {
+        if (e instanceof LibraryError) throw e;
+        throw new LibraryError((e as NodeJS.ErrnoException).code === "ENOENT" ? "The guard library is incomplete." : `guard/${name} cannot be read.`);
+      }
+    }
+    return { key: dir, stamp: stamps.join(";"), meta, fds, close };
+  } catch (e) {
+    close();
+    throw new SnapshotOpenError(e);
+  }
+}
+function stampOf(): LibrarySnapshot | null {
+  let mb = readGuardFile(F.meta, MAX_META);
+  for (;;) {
+    if (!mb) return null;
+    try { return openLibrarySnapshot(mb); } catch (e) {
+      if (!(e instanceof SnapshotOpenError)) throw e;
+      const now = readGuardFile(F.meta, MAX_META);
+      if (now && now.equals(mb)) throw e.original;
+      mb = now;
+    }
+  }
+}
+async function timedSnapshot(time: LoadingTime): Promise<LibrarySnapshot | null> {
+  let mb = await timedMeta(time);
+  for (;;) {
+    checkScoring(time);
+    if (!mb) return null;
+    try { return openLibrarySnapshot(mb); } catch (e) {
+      if (!(e instanceof SnapshotOpenError)) throw e;
+      const now = await timedMeta(time);
+      if (now && now.equals(mb)) throw e.original;
+      mb = now;
+    }
+    await yieldScoring();
+  }
+}
+function validateRecords(meta: Meta, attackRows: AttackRow[], ordinaryRows: OrdinaryRow[], imported: ImportedRow[]): void {
   const attackHashes = new Set(attackRows.map((r) => JSON.stringify([r.c, r.h])));
   if (attackRows.length !== meta.attacks.count || ordinaryRows.length !== meta.ordinary.count ||
       JSON.stringify(segmentsOf(attackRows)) !== JSON.stringify(meta.segments) ||
       imported.length !== meta.attacks.count - meta.attacks.starter ||
-      imported.some((r) => typeof r.t !== "string" || textHash(r.t) !== r.h || !attackHashes.has(JSON.stringify([r.c, r.h]))))
+      imported.some((r) => !validImportedRow(r) || !attackHashes.has(JSON.stringify([r.c, r.h]))))
     throw new LibraryError("The guard library's records do not match its vectors.");
+}
+// The synchronous reader and writer check the same complete candidate before caching or publishing it.
+function validateLibrary(meta: Meta, a: Buffer, o: Buffer, attackRows: AttackRow[], ordinaryRows: OrdinaryRow[], imported: ImportedRow[]): Library {
+  if (a.length !== meta.attacks.count * meta.dim * 4 || o.length !== meta.ordinary.count * meta.dim * 4) throw new LibraryError("The guard library's sizes do not match.");
+  if (fileHash(a) !== meta.attacks.sha256 || fileHash(o) !== meta.ordinary.sha256) throw new LibraryError("The guard library's files do not match its record.");
+  validateRecords(meta, attackRows, ordinaryRows, imported);
   const lib = { meta, attacks: toMatrix(a), ordinary: toMatrix(o), groups: groupsOf(meta.segments) };
   for (const m of [lib.attacks, lib.ordinary]) for (let i = 0; i < m.length; i++) if (!Number.isFinite(m[i])) throw new LibraryError("The guard library holds a number that is not finite.");
-  cached = { key: s.key, stamp: s.stamp, lib };
   return lib;
+}
+export function loadLibrary(): Library | null {
+  const s = stampOf();
+  if (!s) return null;
+  try {
+    if (cached && cached.key === s.key && cached.stamp === s.stamp) return cached.lib;
+    const { meta, fds } = s;
+    const read = (k: DataFile, max: number): Buffer => {
+      const b = readBounded(fds[k], max);
+      if (!b) throw new LibraryError(`guard/${F[k]} is larger than allowed.`);
+      return b;
+    };
+    const a = read("attacks", MAX_VECTORS_BYTES), o = read("ordinary", MAX_VECTORS_BYTES);
+    const lib = validateLibrary(meta, a, o, parseRows<AttackRow>(F.attackRows, read("attackRows", MAX_ROWS_BYTES)),
+      parseRows<OrdinaryRow>(F.ordinaryRows, read("ordinaryRows", MAX_ROWS_BYTES)), parseRows<ImportedRow>(F.imported, read("imported", MAX_ROWS_BYTES)));
+    cached = { key: s.key, stamp: s.stamp, lib };
+    return lib;
+  } finally {
+    s.close();
+  }
+}
+// v1.2.1 (N.8): first loads share the check's deadline. Disk reads, hashing, copies and finite-number scans
+// work in bounded slices, yielding between them; an unfinished snapshot never enters the cache.
+const LOAD_SLICE = 262_144;
+interface LoadingTime extends ScoringTime { reading?: Promise<void> }
+async function loadSlice(fd: number, buffer: Buffer, position: number, time: LoadingTime): Promise<number> {
+  checkScoring(time);
+  await yieldScoring();
+  checkScoring(time);
+  return new Promise<number>((resolve, reject) => {
+    const stop = () => finish(new Error("Meaning check did not finish."));
+    const timer = setTimeout(stop, Math.max(0, time.deadline - Date.now()));
+    const finish = (err: Error | null, n = 0) => {
+      clearTimeout(timer);
+      time.signal?.removeEventListener("abort", stop);
+      if (err) reject(err); else resolve(n);
+    };
+    time.signal?.addEventListener("abort", stop, { once: true });
+    let done!: () => void;
+    time.reading = new Promise<void>(resolve => { done = resolve; });
+    const complete = (err: Error | null, n = 0) => {
+      time.reading = undefined;
+      done();
+      finish(err, n);
+    };
+    try { fs.read(fd, buffer, 0, buffer.length, position, complete); } catch (e) { complete(e as Error); }
+  });
+}
+function closeAfterRead(time: LoadingTime, close: () => void): void {
+  // A timed-out read may still be in the OS. Return now, but never close/reuse its fd under pending I/O.
+  if (time.reading) void time.reading.then(close);
+  else close();
+}
+async function timedMeta(time: LoadingTime): Promise<Buffer | null> {
+  checkScoring(time);
+  const dir = subDir(GUARD_DIR, false);
+  if (!dir) return null;
+  const file = path.join(dir, F.meta);
+  let fd: number;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK); } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new LibraryError("guard/meta.json cannot be read.");
+  }
+  try {
+    ownFile(fd, file);
+    if (fs.fstatSync(fd).size > MAX_META) throw new LibraryError("guard/meta.json is larger than allowed.");
+    const buffer = Buffer.allocUnsafe(LOAD_SLICE), parts: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const n = await loadSlice(fd, buffer, total, time);
+      checkScoring(time);
+      if (!n) break;
+      total += n;
+      if (total > MAX_META) throw new LibraryError("guard/meta.json is larger than allowed.");
+      parts.push(Buffer.from(buffer.subarray(0, n)));
+    }
+    return Buffer.concat(parts, total);
+  } finally {
+    closeAfterRead(time, () => fs.closeSync(fd));
+  }
+}
+async function loadMatrix(fd: number, count: number, dim: number, expectedHash: string, time: LoadingTime): Promise<Float32Array> {
+  const bytes = count * dim * 4;
+  if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > MAX_VECTORS_BYTES || fs.fstatSync(fd).size !== bytes)
+    throw new LibraryError("The guard library's sizes do not match.");
+  const matrix = new Float32Array(count * dim);
+  const target = new Uint8Array(matrix.buffer);
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(LOAD_SLICE);
+  let at = 0;
+  for (;;) {
+    const n = await loadSlice(fd, buffer, at, time);
+    checkScoring(time);
+    if (!n) break;
+    if (at + n > bytes) throw new LibraryError("The guard library's sizes do not match.");
+    hash.update(buffer.subarray(0, n));
+    target.set(buffer.subarray(0, n), at);
+    // Reads may end inside a float. Scan only completed numbers; the next slice covers the partial one.
+    for (let i = Math.floor(at / 4); i < Math.floor((at + n) / 4); i++)
+      if (!Number.isFinite(matrix[i])) throw new LibraryError("The guard library holds a number that is not finite.");
+    at += n;
+  }
+  if (at !== bytes) throw new LibraryError("The guard library's sizes do not match.");
+  if (hash.digest("hex") !== expectedHash) throw new LibraryError("The guard library's files do not match its record.");
+  return matrix;
+}
+async function loadRows<T>(fd: number, time: LoadingTime): Promise<T[]> {
+  const rows: T[] = [];
+  const buffer = Buffer.allocUnsafe(LOAD_SLICE);
+  let at = 0, tail = Buffer.alloc(0);
+  const parse = (line: Buffer) => {
+    // Generated records are at most a few KB, even with escaped imported text. Bound a damaged single record.
+    if (line.length > MAX_ROW_BYTES) throw new LibraryError("The guard library's record is larger than allowed.");
+    const text = line.toString("utf8");
+    if (text.trim()) rows.push(JSON.parse(text) as T);
+  };
+  for (;;) {
+    const n = await loadSlice(fd, buffer, at, time);
+    checkScoring(time);
+    if (!n) break;
+    at += n;
+    if (at > MAX_ROWS_BYTES) throw new LibraryError("The guard library's records are larger than allowed.");
+    const data = Buffer.concat([tail, buffer.subarray(0, n)]);
+    let start = 0;
+    for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
+      parse(data.subarray(start, end));
+      start = end + 1;
+    }
+    tail = Buffer.from(data.subarray(start));
+    if (tail.length > MAX_ROW_BYTES) throw new LibraryError("The guard library's record is larger than allowed.");
+  }
+  parse(tail);
+  return rows;
+}
+async function loadLibraryTimed(time: LoadingTime): Promise<Library | null> {
+  const s = await timedSnapshot(time);
+  if (!s) return null;
+  try {
+    checkScoring(time);
+    if (cached && cached.key === s.key && cached.stamp === s.stamp) return cached.lib;
+    const { meta, fds } = s;
+    const attacks = await loadMatrix(fds.attacks, meta.attacks.count, meta.dim, meta.attacks.sha256, time);
+    const ordinary = await loadMatrix(fds.ordinary, meta.ordinary.count, meta.dim, meta.ordinary.sha256, time);
+    const attackRows = await loadRows<AttackRow>(fds.attackRows, time);
+    const ordinaryRows = await loadRows<OrdinaryRow>(fds.ordinaryRows, time);
+    const imported = await loadRows<ImportedRow>(fds.imported, time);
+    // Record validation is bounded by the same slices, including hashes of the owner's imported texts.
+    const hashes = new Set<string>();
+    const segments: [string, number, number][] = [];
+    for (let i = 0; i < attackRows.length; i++) {
+      if (i % 128 === 0) { await yieldScoring(); checkScoring(time); }
+      const r = attackRows[i];
+      hashes.add(JSON.stringify([r.c, r.h]));
+      const last = segments.at(-1);
+      if (last && last[0] === r.c) last[2]++;
+      else segments.push([r.c, i, 1]);
+    }
+    if (attackRows.length !== meta.attacks.count || ordinaryRows.length !== meta.ordinary.count ||
+        JSON.stringify(segments) !== JSON.stringify(meta.segments) || imported.length !== meta.attacks.count - meta.attacks.starter)
+      throw new LibraryError("The guard library's records do not match its vectors.");
+    for (let i = 0; i < imported.length; i++) {
+      if (i % 128 === 0) { await yieldScoring(); checkScoring(time); }
+      const r = imported[i];
+      if (!validImportedRow(r) || !hashes.has(JSON.stringify([r.c, r.h])))
+        throw new LibraryError("The guard library's records do not match its vectors.");
+    }
+    checkScoring(time);
+    const lib = { meta, attacks, ordinary, groups: groupsOf(meta.segments) };
+    checkScoring(time);
+    cached = { key: s.key, stamp: s.stamp, lib };
+    return lib;
+  } finally {
+    closeAfterRead(time, s.close);
+  }
 }
 export const forgetLibrary = () => {
   cached = null;
@@ -465,7 +711,7 @@ const tooFew = (n: number, rate: number) =>
 export function selfTest(lib: { attacks: Float32Array; ordinary: Float32Array; dim: number; lines: Record<string, Line>; groups: Map<string, [number, number][]> }, rows: AttackRow[]): SelfTest {
   let caught = 0;
   let n = 0;
-  const per: Record<string, { starter_marked: number; adds_little: boolean }> = {};
+  const per: Record<string, { starter_marked: number; adds_little: boolean }> = Object.create(null);
   const counts = new Map<string, number>();
   const starterRuns = lib.groups.get("starter") ?? [];
   for (let r = 0; r < rows.length; r++) {
@@ -656,8 +902,11 @@ function parseTimeout(v: string | undefined): number {
   if (!(n >= 1 && n <= 60)) throw new ConfigError("--timeout takes whole seconds from 1 to 60. The default is 4.");
   return n;
 }
-function embedFailed(e: unknown, when: string): never {
-  if (e instanceof EmbedError) throw new ConfigError(`${when}: ${e.message} Check that the embedding model is loaded and that --url and --model are right.`);
+function embedFailed(e: unknown, when: string, command: "setup" | "import" = "setup"): never {
+  if (e instanceof EmbedError) {
+    const again = command === "import" ? "run the same tiresias guard import command again later" : "run tiresias guard setup again later";
+    throw new ConfigError(`${when}: ${e.message} Check that the embedding model is loaded and that --url and --model are right.${e.code === "network" || e.code === "timeout" ? ` The machine may be busy; ${again}.` : ""}`);
+  }
   throw e;
 }
 
@@ -712,12 +961,15 @@ export async function setup(o: SetupOptions, priv = sessionPrivate()): Promise<S
   try {
     const started = Date.now();
     const rate = parseFalseAlarms(o.falseAlarms);
-    const initial = withGuardLock(() => ({ state: guardState(), imported: safeImported() }));
+    const initial = withGuardLock(() => {
+      const imported = setupImported();
+      return { state: guardState(), imported };
+    });
     const { cfg, again } = await plan(o);
     // A first call tells us the model works and its dimension, before any page is read.
     let dim: number;
     try {
-      dim = (await embed(cfg, [cfg.prefix + "A short test sentence about the weather."], { timeoutMs: SETUP_TIMEOUT_MS }))[0].length;
+      dim = (await embedForBuild(cfg, [cfg.prefix + "A short test sentence about the weather."], { timeoutMs: SETUP_TIMEOUT_MS }))[0].length;
     } catch (e) {
       return embedFailed(e, "The first call to the endpoint");
     }
@@ -744,6 +996,7 @@ export async function setup(o: SetupOptions, priv = sessionPrivate()): Promise<S
       failed = r.failed;
       failedPages.push(...r.failures);
       say(`${ordinary.length} ordinary passages from ${r.tried - r.failed} pages; ${r.failed} pages skipped`);
+      if (r.failed > r.tried / 4) say(`Warning: ${r.failed} of ${r.tried} ordinary pages failed; the machine or network may be busy. Run tiresias guard setup again later.`);
     }
     const pages = new Set(ordinary.map((p) => p.page)).size;
     vectorBudget(dim, start.length + imported.length, ordinary.length);
@@ -776,13 +1029,14 @@ export async function setup(o: SetupOptions, priv = sessionPrivate()): Promise<S
       // v1.2: confirmedWrite holds the config lock before any library file is replaced.
       confirmedWrite({ name: "guard" }, (x) => void (x.guard = cfg), () => {
         unchangedGuard(initial.state);
-        advanceGuard();
         writeLibrary(meta, attacks, rows, ord, ordinary.map((p) => ({ p: p.page, h: textHash(p.text) })), imported);
       }, { confirm: o.confirm, again });
       forgetLibrary();
     });
     const lib = showLibrary(meta);
-    return { status: "ok", message: `The meaning check is set up: ${meta.attacks.count} attack texts, ${meta.ordinary.count} ordinary passages from ${pages} pages. ${libraryText(meta)} It runs on local model mode's reads (tiresias mcp --local, tiresias read --local).`, guard: cfg, library: lib, seconds: Math.round((Date.now() - started) / 1000) };
+    const fewerPages = tried !== undefined && failed !== undefined && failed > tried / 4
+      ? ` The alarm lines were built from ${pages} of ${tried} pages (fewer than usual); run tiresias guard setup again later.` : "";
+    return { status: "ok", message: `The meaning check is set up: ${meta.attacks.count} attack texts, ${meta.ordinary.count} ordinary passages from ${pages} pages.${fewerPages} ${libraryText(meta)} It runs on local model mode's reads (tiresias mcp --local, tiresias read --local).`, guard: cfg, library: lib, seconds: Math.round((Date.now() - started) / 1000) };
   } finally {
     if (failedPages.length) say(`failed pages: ${failedPages.map((p) => `${p.url} (${p.reason})`).join(", ")}`);
   }
@@ -804,7 +1058,7 @@ function build(cfg: GuardConfig, dim: number, rate: number, rows: AttackRow[], a
   const segments = segmentsOf(rows);
   const groups = groupsOf(segments);
   const cal = calScores(attacks, groups, ordinary, pages, dim);
-  const lines: Record<string, Line> = {};
+  const lines: Record<string, Line> = Object.create(null);
   for (const [c, sc] of cal.scores) {
     const kept = Object.hasOwn(keep, c) ? keep[c] : undefined;
     lines[c] = kept ? { threshold: kept.threshold, marked: Array.from(sc).filter((x) => x > kept.threshold).length } : lineFor(sc, rate);
@@ -812,7 +1066,7 @@ function build(cfg: GuardConfig, dim: number, rate: number, rows: AttackRow[], a
   let any = 0;
   for (let k = 0; k < cal.rows.length; k++) if ([...cal.scores].some(([c, sc]) => sc[k] > lines[c].threshold)) any++;
   const self = selfTest({ attacks, ordinary, dim, lines, groups }, rows);
-  const collections: Record<string, number> = {};
+  const collections: Record<string, number> = Object.create(null);
   for (const r of rows) if (r.c !== "starter") collections[r.c] = (collections[r.c] ?? 0) + 1;
   return {
     v: META_VERSION,
@@ -841,27 +1095,99 @@ function rowBudget(name: string, rows: unknown[]): void {
   for (const row of rows) bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
   fileBudget(name, bytes, MAX_ROWS_BYTES);
 }
-// Every file first, meta.json last: a reader in between treats a fingerprint mismatch as not run.
-function writeLibrary(meta: Meta, attacks: Buffer, rows: AttackRow[], ordinary: Buffer | null, ordRows: OrdinaryRow[] | null, imported: ImportedRow[]): void {
+// Every new generation is complete and fsynced before meta.json's one rename makes it current.
+function writeLibrary(meta: Meta, attacks: Buffer, rows: AttackRow[], ordinary: Buffer, ordRows: OrdinaryRow[], imported: ImportedRow[]): void {
+  meta.layout = "generation";
+  const names = libraryFiles(meta);
   const files: [string, Buffer, number][] = [
-    [F.attacks, attacks, MAX_VECTORS_BYTES], [F.attackRows, jsonl(rows), MAX_ROWS_BYTES],
-    [F.imported, jsonl(imported), MAX_ROWS_BYTES],
-    ...(ordinary ? [[F.ordinary, ordinary, MAX_VECTORS_BYTES] as [string, Buffer, number]] : []),
-    ...(ordRows ? [[F.ordinaryRows, jsonl(ordRows), MAX_ROWS_BYTES] as [string, Buffer, number]] : []),
+    [names.attacks, attacks, MAX_VECTORS_BYTES], [names.attackRows, jsonl(rows), MAX_ROWS_BYTES],
+    [names.imported, jsonl(imported), MAX_ROWS_BYTES],
+    [names.ordinary, ordinary, MAX_VECTORS_BYTES], [names.ordinaryRows, jsonl(ordRows), MAX_ROWS_BYTES],
     [F.meta, Buffer.from(JSON.stringify(meta, null, 1) + "\n"), MAX_META],
   ];
   for (const [name, data, max] of files) fileBudget(name, data.length, max);
-  for (const [name, data] of files) writeGuardFile(name, data);
+  validateLibrary(parseMeta(files.at(-1)![1]), attacks, ordinary,
+    parseRows<AttackRow>(F.attackRows, files[1][1]), parseRows<OrdinaryRow>(F.ordinaryRows, files[4][1]),
+    parseRows<ImportedRow>(F.imported, files[2][1]));
+  advanceGuard();
+  for (const [name, data] of files.slice(0, -1)) writeGuardFile(name, data);
+  // Persist the new names before persisting the pointer to them.
+  syncGuardDir();
+  writeGuardFile(F.meta, files.at(-1)![1]);
+  syncGuardDir();
+  cleanGenerations(meta);
 }
-function safeImported(): ImportedRow[] {
+function syncGuardDir(): void {
+  const fd = fs.openSync(subDir(GUARD_DIR, false)!, fs.constants.O_RDONLY);
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function cleanGenerations(meta: StorageMeta | null): void {
+  const dir = subDir(GUARD_DIR, false);
+  if (!dir) return;
+  const keep = new Set([F.meta, ...Object.values(libraryFiles(meta))]);
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return; }
+  for (const name of names) {
+    if (keep.has(name) || !(Object.values(F).includes(name as typeof F[keyof typeof F]) || /^g-[0-9a-f]{16}-/.test(name) || /\.[0-9a-f]{16}\.tmp$/.test(name))) continue;
+    try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* old generations are best effort */ }
+  }
+}
+// A damaged pointer can be rebuilt only when the imported texts have one possible source. Keep that source
+// and any abandoned generations until the replacement library has committed; cleanup must not choose for us.
+function setupImported(): ImportedRow[] {
+  let meta: Meta | null = null;
+  let damaged = false;
   try {
-    const rows = readRows<ImportedRow>(F.imported);
-    if (rows.some((r) => !r || typeof r.t !== "string" || typeof r.c !== "string" || typeof r.h !== "string"))
+    const bytes = readGuardFile(F.meta, MAX_META);
+    meta = bytes ? parseMeta(bytes) : null;
+  } catch {
+    damaged = true;
+  }
+  if (meta) return safeImported(meta);
+  const dir = subDir(GUARD_DIR, false);
+  const names = dir ? fs.readdirSync(dir) : [];
+  const candidates = names.filter(name => name === F.imported || /^g-[0-9a-f]{16}-imported\.jsonl$/.test(name));
+  if (candidates.length === 1) return readImported(candidates[0], true);
+  if (!names.length) return [];
+  const state = damaged ? "damaged" : "missing";
+  const why = candidates.length > 1 ? "the imported texts cannot be told apart" : "the imported texts cannot be recovered because no imported file was found";
+  throw new ConfigError(`guard/meta.json is ${state} and ${why}. Nothing was changed.`);
+}
+function safeImported(meta?: Meta | null): ImportedRow[] {
+  if (meta === undefined) {
+    try {
+      const bytes = readGuardFile(F.meta, MAX_META);
+      meta = bytes ? parseMeta(bytes) : null;
+    } catch {
+      throw new ConfigError("guard/meta.json is damaged or cannot be read. Nothing was changed. Run tiresias guard setup to rebuild it.");
+    }
+  }
+  const rows = readImported(libraryName(F.imported, meta), meta !== null, !!meta);
+  if ((meta && rows.length !== meta.attacks.count - meta.attacks.starter))
+    throw new ConfigError("guard/imported.jsonl does not match the library's record. Nothing was changed.");
+  return rows;
+}
+function validImportedRow(r: ImportedRow): boolean {
+  return !!r && typeof r.t === "string" && typeof r.c === "string" && NAME_RE.test(r.c) && r.c !== "starter" &&
+    typeof r.h === "string" && textHash(r.t) === r.h;
+}
+function readImported(name: string, required: boolean, active = false): ImportedRow[] {
+  let rows: ImportedRow[];
+  try {
+    const bytes = readGuardFile(name, MAX_ROWS_BYTES);
+    if (required && !bytes) throw new LibraryError("The active imported file is missing.");
+    rows = parseRows<ImportedRow>(F.imported, bytes);
+    if (rows.some(r => !r || typeof r.t !== "string" || typeof r.c !== "string" || typeof r.h !== "string"))
       throw new Error("invalid imported row");
-    return rows;
   } catch {
     throw new ConfigError(`guard/${F.imported} cannot be read or has an invalid line. Nothing was changed.`);
   }
+  // Keep the owner's existing active-library refusal; recovery still validates every row here.
+  if (active && rows.some(r => textHash(r.t) !== r.h))
+    throw new ConfigError("guard/imported.jsonl does not match the library's record. Nothing was changed.");
+  if (rows.some(r => !validImportedRow(r)))
+    throw new ConfigError(`guard/${F.imported} cannot be read or has an invalid line. Nothing was changed.`);
+  return rows;
 }
 
 // The owner's own collection of known planted texts. A .jsonl (or .json) file takes one {"text": ...} object per
@@ -882,7 +1208,8 @@ export async function importFile(file: string, name: string | undefined, priv = 
     const cfg = loadGuard(isOwnerAddress);
     if (!cfg) throw new ConfigError("The meaning check is not set up. Run tiresias guard setup first.");
     const imported = safeImported();
-    return { cfg, lib: loadLibraryOrFail(), state: guardState(), rows: readRows<AttackRow>(F.attackRows), ordRows: readRows<OrdinaryRow>(F.ordinaryRows), imported };
+    const lib = loadLibraryOrFail();
+    return { cfg, lib, state: guardState(), rows: readRows<AttackRow>(F.attackRows), ordRows: readRows<OrdinaryRow>(F.ordinaryRows), imported };
   });
   const { cfg, lib, rows, ordRows } = initial;
   if (lib.meta.model !== cfg.model || lib.meta.prefix !== cfg.prefix) throw new ConfigError("The library was built for another model or prefix than the setting names. Run tiresias guard setup again first.");
@@ -946,7 +1273,7 @@ export async function importFile(file: string, name: string | undefined, priv = 
     try {
       nv = await embedAll(cfg, fresh.map((f) => cfg.prefix + f.t), { timeoutMs: SETUP_TIMEOUT_MS, dim: lib.meta.dim, progress: progress(fresh.length) });
     } catch (e) {
-      return embedFailed(e, "Embedding the new texts");
+      return embedFailed(e, "Embedding the new texts", "import");
     }
     const attacks = Buffer.concat([Buffer.from(lib.attacks.buffer, lib.attacks.byteOffset, lib.attacks.byteLength), toBuffer(nv, lib.meta.dim)]);
     meta = build(cfg, lib.meta.dim, lib.meta.false_alarms, allRows, toMatrix(attacks), lib.ordinary, ordRows.map((r) => r.p), {
@@ -954,8 +1281,7 @@ export async function importFile(file: string, name: string | undefined, priv = 
     }, lib.meta.lines);
     withGuardLock(() => {
       unchangedGuard(initial.state);
-      advanceGuard();
-      writeLibrary(meta, attacks, allRows, null, null, imported);
+      writeLibrary(meta, attacks, allRows, Buffer.from(lib.ordinary.buffer, lib.ordinary.byteOffset, lib.ordinary.byteLength), ordRows, imported);
       forgetLibrary();
     });
   }
@@ -1041,6 +1367,7 @@ export async function check(text: string): Promise<{ status: "ok"; message: stri
   if (lib.meta.model !== cfg.model || lib.meta.prefix !== cfg.prefix) throw new ConfigError("The library was built for another model or prefix than the setting names. Run tiresias guard setup again.");
   const t = text.trim();
   if (!t) throw new ConfigError("Usage: tiresias guard check [--file <path> | <text>]");
+  const rows = readRows<AttackRow>(F.attackRows);
   let vectors: Awaited<ReturnType<typeof textVectors>>;
   try {
     // v1.2: use local mode's whole-text chunks, limits and vectors, never a prefix prediction.
@@ -1048,7 +1375,6 @@ export async function check(text: string): Promise<{ status: "ok"; message: stri
   } catch (e) {
     return embedFailed(e, "The endpoint");
   }
-  const rows = readRows<AttackRow>(F.attackRows);
   let best = -Infinity;
   let at = 0;
   const dim = lib.meta.dim;
@@ -1186,9 +1512,9 @@ export async function meaningCheck(texts: string[], opts: { signal?: AbortSignal
   }
   if (!cfg) return undefined;
   try {
-    const lib = loadLibrary();
-    if (!lib || lib.meta.model !== cfg.model || lib.meta.prefix !== cfg.prefix) return { not_run: true };
     const deadline = Date.now() + cfg.timeout_seconds * 1000;
+    const lib = await loadLibraryTimed({ deadline, signal: opts.signal, yieldAt: Date.now() + 8 });
+    if (!lib || lib.meta.model !== cfg.model || lib.meta.prefix !== cfg.prefix) return { not_run: true };
     const { chunks, vec, time } = await textVectors(texts, cfg, lib, opts, deadline);
     const signs = new Map<string, number>();
     const marked = new Set<string>();

@@ -19,7 +19,7 @@ import { ensureSlipKey, readSlipKey, retiredSlipKeys } from "./keys.js";
 import { releaseLock, stillOwned, takeLock } from "./savedlock.js";
 import { bound as boundReceipt } from "./receipts.js";
 import { DEFAULT_LIMITS, loadLimits, loadSavingMode, type Limits } from "./config.js";
-import { NOFOLLOW, NONBLOCK, checkSub, rmRegular, isPrivate, ownFile, profileName, readBounded, readHome, sha256, subDir, PRIVATE_WRITE, PrivateWriteError } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, checkSub, rmRegular, isPrivate, ownFile, profileName, readBounded, readHome, sha256, subDir, PRIVATE_WRITE, PrivateWriteError } from "./store.js";
 import { PARSER_VERSION, type Receipt } from "./types.js";
 
 export const MANIFEST_VERSION = 1;
@@ -350,8 +350,10 @@ export function saveSnapshot(input: SaveInput, receipts: Receipt[], limits?: Lim
       writeNew(path.join(tmp, "manifest.json"), manifestBytes);
       sameDir(d, dirId), sameDir(tmp, tmpId);
       if (!stillOwned(d, held!.token)) throw new SavedError("The snapshot lock changed.");
+      syncDirectory(tmp);
       fs.renameSync(tmp, path.join(d, id)); // one step: a reader never sees half a snapshot
       made = false;
+      syncDirectory(d);
       sameDir(path.join(d, id), tmpId); // the folder now named by the id is the one just written
     } catch {
       if (made) removeDir(tmp, true);

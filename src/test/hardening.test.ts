@@ -161,7 +161,7 @@ test("Codex v0.9 hardening round 1d (HIGH): CLI receipts and history keep every 
   }
 });
 
-test("Codex v0.9 hardening round 4c (HIGH): heavy jobs are capped per process; past the line a call is refused at once", async () => {
+test("Codex v0.9 hardening round 4c (HIGH): heavy jobs are capped per process; past the line a call is refused at once", async (t) => {
   const { Slots, Busy } = await import("../slots.js");
   // The line: in order, a released slot goes straight to the next in line, a full line refuses, a cancel leaves it.
   const q = new Slots(1, 1);
@@ -179,18 +179,27 @@ test("Codex v0.9 hardening round 4c (HIGH): heavy jobs are capped per process; p
   r3(); // a second release changes nothing
   assert.equal(q.active, 0);
 
-  // Parser workers: many big jobs at once never run more than WORKER_MAX workers.
+  // Parser workers: freeze the work deadline, not the workers. This checks admission,
+  // not whether this machine can start and finish parsing within five real seconds.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const sandbox = await import("../sandbox.js");
-  const big = "<html><body>" + "<p>word ".repeat(20_000) + "</body></html>";
-  let most = 0;
-  const watch = setInterval(() => (most = Math.max(most, sandbox.workerLoad().active)), 1);
+  const body = "word ".repeat(sandbox.INLINE_MAX / 5 + 1);
+  const job = { op: "parse", kind: "text", body, url: "https://x.example/" } as const;
+  const jobs = Array.from({ length: sandbox.WORKER_MAX + sandbox.WORKER_QUEUE }, () => sandbox.runUntrusted(job, body.length));
   try {
-    await Promise.all(Array.from({ length: 12 }, () => sandbox.runUntrusted({ op: "parse", kind: "html", body: big, url: "https://x.example/" }, big.length)));
+    // Slot admission is synchronous; no worker message has been delivered yet.
+    assert.deepEqual(sandbox.workerLoad(), { active: sandbox.WORKER_MAX, queued: sandbox.WORKER_QUEUE });
+    await assert.rejects(sandbox.runUntrusted(job, body.length), { code: "timeout", message: sandbox.BUSY_TEXT });
+    assert.deepEqual(sandbox.workerLoad(), { active: sandbox.WORKER_MAX, queued: sandbox.WORKER_QUEUE }, "overflow rejected before any work finished");
+    await Promise.all(jobs);
+    assert.deepEqual(sandbox.workerLoad(), { active: 0, queued: 0 }, "every admitted job finished and released its slot");
   } finally {
-    clearInterval(watch);
+    await Promise.allSettled(jobs);
+    sandbox.stopWorker();
   }
-  assert.ok(most >= 1 && most <= sandbox.WORKER_MAX, `at most ${sandbox.WORKER_MAX} workers at once (saw ${most})`);
+});
 
+test("Codex v0.9 hardening round 4c (HIGH): MCP overflow is refused before running calls finish", async () => {
   // MCP: past MCP_MAX running and MCP_QUEUE waiting, a call gets an error envelope at once.
   const { createServer, MCP_MAX, MCP_QUEUE, MCP_BUSY } = await import("../mcp.js");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -208,8 +217,13 @@ test("Codex v0.9 hardening round 4c (HIGH): heavy jobs are capped per process; p
   await client.connect(b);
   const n = MCP_MAX + MCP_QUEUE + 3;
   const calls = Array.from({ length: n }, (_, i) => client.callTool({ name: "read", arguments: { url: `${slow.url}/p${i}` } }, undefined, { timeout: 60_000 }));
-  await new Promise((r) => setTimeout(r, 500));
-  release();
+  // The overflow replies themselves are the handshake; no scheduling delay is assumed.
+  try {
+    const overflow = await Promise.all(calls.slice(-3));
+    assert.ok(overflow.every((r: any) => r.isError && JSON.parse(r.content[0].text).message === MCP_BUSY));
+  } finally {
+    release();
+  }
   const out = await Promise.all(calls);
   const busy = out.filter((r: any) => JSON.parse(r.content[0].text).message === MCP_BUSY);
   assert.equal(busy.length, 3, "exactly the calls past the line were refused");

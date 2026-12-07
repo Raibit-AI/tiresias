@@ -43,7 +43,14 @@ for (const c of fixture.cases) {
     assert.equal(out.status, "ok", out.message);
     const entry = readJson<CacheEntry>(cachePath(url))!;
     assert.equal(entry.parsed.text_chars, c.before.text_chars);
-    assert.equal(entry.parsed.links.length, c.before.links);
+    // Named link-cap allowance only: the frozen 100 remains intact; /link-100 and
+    // the quiet navigation's /after-cap are now retained. All shell checks still apply.
+    const uncappedLinks = c.id === "wrapper-link-cap";
+    if (uncappedLinks) {
+      assert.equal(c.before.links, 100);
+      assert.deepEqual(entry.parsed.links.slice(100).map(l => l.url), [`${srv.url}/link-100`, `${srv.url}/after-cap`]);
+    }
+    assert.equal(entry.parsed.links.length, c.before.links + (uncappedLinks ? 2 : 0));
     assert.equal(looksLikeShell(entry.parsed, /<script\b/i.test(c.html)), shell);
     assert.equal(entry.shell === true, shell);
     assert.equal(out.message?.includes(fixture.shell_note) ?? false, shell);

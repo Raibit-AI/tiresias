@@ -457,10 +457,10 @@ test("W-03: a second agent gets a still-fresh copy with no request to the site, 
   assert.ok(uc(b).outline.length > 0, "an agent that never read this copy gets its content, not a one-line unchanged");
   assert.match(b.message!, /stays fresh until/);
   assert.ok(!trusted(b).includes("claude-code"), "the agent name is caller-supplied, so it stays inside untrusted_content");
-  // the agent that fetched it gets the one-line answer
+  // a new agent can share the fetcher's client name, so it gets the outline too
   const again = await engine.read(s.url + "/p", {}, { agent: "claude-code" });
   assert.equal(again.cache, "fresh");
-  assert.equal(uc(again).outline, undefined);
+  assert.deepEqual(uc(again).outline, uc(a).outline);
   assert.match(again.message!, /Nothing was re-read/);
   // check is free too
   const c = await engine.check(s.url + "/p", { agent: "nova" });

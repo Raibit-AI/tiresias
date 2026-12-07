@@ -374,7 +374,7 @@ test("ETag: repeat read and check answer unchanged from a 304", async () => {
   const again = await engine.read(s.url + "/e");
   assert.equal(again.status, "unchanged");
   assert.match(again.message ?? "", /Unchanged since/);
-  assert.equal(uc(again).outline, undefined);
+  assert.deepEqual(uc(again).outline, uc(first).outline);
   assert.equal(s.hits.filter((h) => h.path === "/e").at(-1)!.headers["if-none-match"], '"v1"');
   const withQ = await engine.read(s.url + "/e", { question: "carrots" });
   assert.equal(withQ.status, "unchanged");
@@ -521,7 +521,7 @@ test("Codex #16: results stay within a size budget and page", async () => {
   const size = JSON.stringify(p1).length;
   assert.ok(size < 60_000, `page 1 is ${size} bytes`);
   assert.ok(uc(p1).pages > 1);
-  assert.ok(uc(p1).links.length <= 100);
+  assert.ok(Buffer.byteLength(JSON.stringify(uc(p1).links)) < engine.BUDGET.links + 400);
   const p2 = await engine.read(s.url + "/big", { page: 2 });
   assert.notDeepEqual(uc(p2).outline[0], uc(p1).outline[0]);
   const last = await engine.read(s.url + "/big", { page: uc(p1).pages });

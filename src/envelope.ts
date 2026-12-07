@@ -39,7 +39,7 @@ export type Opts = {
   localSectionBytes?: (content: Uc, label: boolean) => number; // local metadata and labels before pagination
   beforeLocalRecord?: (e: Envelope, meta: CallMeta) => Promise<void>; // Internal local shaping, before the history line is written
 };
-// W-03: how this call used the shared cache, and who is asking (for cached_by and the repeat-read rule).
+// W-03: how this call used the shared cache, and who is asking (caller-supplied provenance).
 export type Serve = { cache?: CacheUse; agent?: string; render?: import("./render.js").RenderTop; save?: import("./pipeline.js").SaveCtx }; // render: W-10 (v0.7); save: W-28 (v0.8)
 export const MAX_AGENT = 200; // same bound as history
 // How the diff went for this call. `fresh` = a list of changes was just worked out.
@@ -68,6 +68,22 @@ export type Uc = Record<string, unknown>;
 // Result budgets. An MCP client has to hold the whole reply, so every large
 // list is cut into pages that stay under these sizes (plus a little overhead).
 export const BUDGET = { outline: 25_000, links: 15_000, forms: 12_000, sectionText: 20_000, total: 60_000, hardLimit: 100_000 };
+
+// Space beyond the measured section envelope, in serialized UTF-8 bytes.
+// Conservative maxima (keys, punctuation and added message separators included):
+// guardedCall: signed 16, safety 36, all four site_settings 80, all six flag
+// codes plus READ_PAST_FLAG 400, private 16, profile 48; MCP tab 80 (two numbers).
+// Deferred discovery: doors_pending plus DOORS_PENDING and a message key 160.
+// Resume: source plus its provided-page message 256, ticket 80; receipts_in_log 24.
+// Translation after measurement: metadata (100 UTF-16 command-name units, escaped
+// at up to six bytes each) plus message 1,024; 30 findings with at most 126
+// UTF-16 snippet units and fixed details, plus flag/count changes, under 32,000.
+// Translation text (64 KiB of hook output, at most 393,218 JSON bytes) is
+// fitted separately within the same reduced whole-reply limit. Cache, save,
+// render, language, changes, receipts, settings notices and profile are already
+// measured; reserving profile/private again is harmless. The remaining space is
+// slack for the fixed outer fields, not a change to the soft paging budgets.
+export const SECTION_OUTER_BYTES = 40_000;
 
 export function envRaw(
   url: string,
@@ -301,7 +317,8 @@ async function guardedCall(
   // W-15: the once-a-day trim. Not in private mode (a private call leaves the store as it found it).
   if (!priv && record) await enforceLimits();
   // One deadline for the whole call, plus the caller's cancellation if any, plus the server shutting down (v0.6).
-  const signals = [AbortSignal.timeout(60_000), shutdownSignal, ...(ctx.signal ? [ctx.signal] : [])];
+  const cancellation = AbortSignal.any([shutdownSignal, ...(ctx.signal ? [ctx.signal] : [])]);
+  const signals = [AbortSignal.timeout(60_000), cancellation];
   const endCall = enterCall(); // a shutdown waits for this call's own cleanup (background.ts)
   let out: Envelope;
   const sent = { requests: 0, signed: 0 };
@@ -317,6 +334,7 @@ async function guardedCall(
     const body = async () => {
       const store = callContext.getStore();
       if (store) {
+        store.cancellation = cancellation;
         store.site = site;
         store.sites = loadSites(); // the call's snapshot of the site settings (a bad value fails the call, by name)
       }

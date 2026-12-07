@@ -55,7 +55,7 @@ function secureDir(d: string, create = true, mkdir = create): boolean {
     // a link loop, a file in the way) is an error, never silently "nothing".
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     if (!create || !mkdir) return false;
-    fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    mkdirTree(d);
     st = fs.lstatSync(d);
   }
   // Never follow a symlink for the store folder: a chmod would land on its target.
@@ -198,7 +198,7 @@ export function ensureRoot(): string {
   const dir = rootDir();
   if (!secureDir(dir, false)) {
     try {
-      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      mkdirTree(dir);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
@@ -267,6 +267,7 @@ export function home(): string {
 export function mkdirOne(d: string): void {
   try {
     fs.mkdirSync(d, { mode: 0o700 });
+    noteCreatedDirectory(d);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (code === "EEXIST") return;
@@ -400,10 +401,58 @@ export class PrivateWriteError extends TiresiasError {
 }
 const PRIVATE_EXCEPT = new Set(["cooldowns.jsonl"]);
 
-export function writeJson(file: string, data: unknown): void {
+// Remember folders this process created, including a root made by an earlier cache-only write.
+// Their names need persistence when evidence or permission state is first published beneath them.
+const createdDirectories = new Set<string>();
+export function noteCreatedDirectory(dir: string): void {
+  createdDirectories.add(path.resolve(dir));
+}
+function mkdirTree(dir: string): void {
+  const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (first) {
+    for (let current = path.resolve(dir); ; current = path.dirname(current)) {
+      noteCreatedDirectory(current);
+      if (current === path.resolve(first)) break;
+    }
+  }
+}
+
+// Persist a published name, then any newly created folder names in its ancestry. Replacing a
+// record always needs its own folder fsync; unchanged ancestors need no repeated fsync.
+export function syncDirectory(dir: string): void {
+  let root = path.resolve(rootDir());
+  let current = path.resolve(dir);
+  // Exporters resolve their destination first (e.g. /var -> /private/var on macOS).
+  if (current !== root && !current.startsWith(root + path.sep)) {
+    try { root = fs.realpathSync.native(root); } catch { /* an external export needs no store */ }
+  }
+  const inStore = current === root || current.startsWith(root + path.sep);
+  const synced = new Set<string>();
+  const sync = (current: string) => {
+    // secureDir already permits checked, trusted ancestors of the root (macOS /tmp is a link).
+    // Resolve only that outer ancestor; store folders themselves must still refuse final symlinks.
+    const folder = inStore && current !== root && !current.startsWith(root + path.sep) ? fs.realpathSync.native(current) : current;
+    const fd = fs.openSync(folder, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | NOFOLLOW);
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    synced.add(current);
+  };
+  sync(current);
+  for (; ; current = path.dirname(current)) {
+    if (createdDirectories.has(current)) {
+      const parent = path.dirname(current);
+      if (!synced.has(parent)) sync(parent);
+      createdDirectories.delete(current);
+    }
+    if (current === path.dirname(current)) break;
+  }
+}
+
+// Evidence and permission state are durable by default; disposable caches/housekeeping opt out.
+export function writeJson(file: string, data: unknown, sync = true): void {
   if (isPrivate()) throw new PrivateWriteError(PRIVATE_WRITE);
   home(); // the store and its cache folder exist and are checked before anything is written
-  // Exclusive random temp name (cannot be pre-planted as a symlink), then rename.
+  // Exclusive random temp name (cannot be pre-planted as a symlink), persist its bytes, then rename
+  // and persist the new directory entry unless this is disposable state.
   // rename replaces a symlink at the destination instead of following it.
   const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o600);
@@ -415,10 +464,12 @@ export function writeJson(file: string, data: unknown): void {
         if (written <= 0) throw new Error("Could not finish writing JSON: no progress.");
         off += written;
       }
+      if (sync) fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
     fs.renameSync(tmp, file);
+    if (sync) syncDirectory(path.dirname(file));
   } finally {
     fs.rmSync(tmp, { force: true });
   }
@@ -585,8 +636,15 @@ export function rmRegular(file: string): void {
 // Readers skip the blank lines this makes.
 // A shared entry (cooldowns.jsonl) is appended at the root with ensureRoot(): it never chmods and never
 // creates cache/, so it is the one write a private call may make.
-export function appendLine(name: string, obj: unknown): void {
+// Durable evidence opts in; cooldowns keep their inexpensive, non-durable append.
+export function appendLine(name: string, obj: unknown, sync = false): void {
+  appendLines(name, [obj], sync);
+}
+
+// Several rows from one operation share one descriptor and one final file fsync.
+export function appendLines(name: string, rows: readonly unknown[], sync = false): void {
   if (isPrivate() && !PRIVATE_EXCEPT.has(name)) throw new PrivateWriteError(PRIVATE_WRITE);
+  if (!rows.length) return;
   const rootOnly = scopeOf(name) === "shared";
   const h = rootOnly ? ensureRoot() : home();
   const file = path.join(h, name);
@@ -598,7 +656,7 @@ export function appendLine(name: string, obj: unknown): void {
       if (!checkSub(d)) throw new Error(`${d} could not be created`);
     }
   }
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | NOFOLLOW | NONBLOCK, 0o600);
+  const { fd, created } = openAppend(file);
   try {
     ownFile(fd, file);
     // v0.6 (Codex browse round 2): a log file with a second hard link could be a file outside the store
@@ -607,10 +665,34 @@ export function appendLine(name: string, obj: unknown): void {
     if (!rootOnly) fs.fchmodSync(fd, 0o600);
     // Always start with a newline: a crash can leave an unterminated last line, and this makes
     // sure it cannot swallow this record. Every reader skips the blank lines this makes.
-    const buf = Buffer.from("\n" + JSON.stringify(obj) + "\n");
-    for (let off = 0; off < buf.length; ) off += fs.writeSync(fd, buf, off, buf.length - off);
+    for (const obj of rows) {
+      const buf = Buffer.from("\n" + JSON.stringify(obj) + "\n");
+      for (let off = 0; off < buf.length; ) off += fs.writeSync(fd, buf, off, buf.length - off);
+    }
+    if (sync) fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
+  }
+  if (sync && created) syncDirectory(path.dirname(file));
+}
+
+// O_EXCL identifies creation by this call without a stat/open race. An existing file needs only
+// its bytes synced. We accept the small remaining risk that another process created its name
+// but failed to sync the directory (or an earlier creation attempt here failed that sync).
+export function openAppend(file: string): { fd: number; created: boolean } {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | NOFOLLOW | NONBLOCK;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return { fd: fs.openSync(file, flags | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600), created: true };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    try {
+      return { fd: fs.openSync(file, flags), created: false };
+    } catch (e) {
+      // A concurrent deletion can remove the existing name. Try creation again, at most three times.
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT" || attempt === 3) throw e;
+    }
   }
 }
 

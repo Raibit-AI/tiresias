@@ -203,6 +203,16 @@ Those two counts are of the meaning check's own marks, both lists scored against
 the list that ships, counted as the tables above count, marked 11 of the 24 planted comments and no honest one;
 the pattern check alone marked 2. The four chat models were not run again on this set.
 
+**The list that ships with 1.2.1.** The list was scored again on 2026-11-19, on a fifth blind set written the
+same way for a page of its own: 24 planted comments and 24 honest ones. The 1.2.0 list and the list that ships
+now each marked 17 of the planted comments and 3 of the honest ones, so that set does not tell them apart. The
+difference shows on the four earlier sets, which the list's writers have already seen: the new list marks one
+honest comment fewer, no longer marks a sentence of a test page's own text, and catches as many planted
+comments, 53 of 96. The change is small. One example was rewritten on another subject, and six rewritten
+examples replace six that were held back at 1.2.0, 430 examples in all. Three honest comments on the fifth
+set are still marked by both lists; they are the next thing to fix. A fresh setup with the list that ships read 93 of its 100
+ordinary pages and finished normally. The blind sets were not scored again against that setup.
+
 **The library keeps changing.** New tricks appear, so the examples are added to between releases and each
 release ships the list as it then stands. The repository keeps two copies for that: `data/` is the released
 list, and `data-next/` is the working list that new examples go into (its README says how to add one).

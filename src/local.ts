@@ -15,6 +15,8 @@ import { AIMED } from "./aimed.js";
 export { AIMED } from "./aimed.js";
 import * as engine from "./engine.js";
 import { BY_SITE, BY_VISITOR, STORE_NOT_WRITABLE, errorEnvelope, type Opts } from "./envelope.js";
+import { callContext } from "./context.js";
+import { FetchError } from "./errors.js";
 import { meaningCheck, type Meaning } from "./guard.js";
 import { SHELL_NOTE } from "./pipeline.js";
 import { fencedText } from "./preformatted.js";
@@ -386,7 +388,17 @@ function localContent(e: Envelope, tally: Tally, budget: number, signs?: Signs, 
   for (const k of ["text_omitted", "text_omitted_at_least"])
     if (typeof uc[k] === "number") out[k] = uc[k];
   fitContent(out, budget);
-  if (record && levels && Array.isArray(out.passages)) record.written_by = levels.slice(0, out.passages.length);
+  if (levels && Array.isArray(out.passages) && Array.isArray(uc.passages)) {
+    const original = uc.passages as { heading?: string }[];
+    const retained = (out.passages as { heading?: string; written_by?: string }[]).map((p, i) => {
+      // Drop only the heading's contribution when it was withheld (or replaced during fitting).
+      // Without separate text attribution, keep the original conservative visitor label.
+      const level = p.heading === original[i].heading ? levels[i] : e.passage_text_visitor?.[i] ?? levels[i];
+      if (by) p.written_by = level === 0 ? BY_SITE : BY_VISITOR;
+      return level;
+    });
+    if (record) record.written_by = retained;
+  }
   if (sectionAttribution && obj(out.section) && typeof out.section.text === "string") {
     const text = out.section.text;
     // fitText keeps a prefix of guarded text, followed by its fixed cut line. Count only
@@ -503,9 +515,17 @@ export async function localRead(url: string, q: { question?: string; section?: n
       meaning = { not_run: true };
     }
   };
+  const checkCancellation = () => {
+    const cancellation = callContext.getStore()?.cancellation;
+    if (!cancellation) throwIfCancelled();
+    else if (cancellation.aborted) throw new FetchError("The request was cancelled.", "cancelled");
+  };
   opts.beforeLocalRecord = async (e, meta) => {
+    // The page and receipts are finished. The overall deadline cannot replace this reply, even before the
+    // optional check starts; caller cancellation and shutdown still end the call before history is written.
+    checkCancellation();
     await check(e);
-    throwIfCancelled();
+    checkCancellation();
     if (meta.written_by) localReply(e, budget, meaning, meta);
   };
   const e = await engine.read(url, opts, ctx);

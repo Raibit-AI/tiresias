@@ -1313,15 +1313,15 @@ test("round 75: one answer at a time across processes; no shared write without t
     release();
     c.kill();
   }
-  // A held lock: reserve does not write the file, and stays clear of the holder.
+  // A held lock: reserve waits briefly, refuses, and does not write the file.
   const dir = path.join(home(), "hosts");
   const file = fs.readdirSync(dir).find((n) => !n.includes("."))!;
   const before = fs.readFileSync(path.join(dir, file), "utf8");
   fs.writeFileSync(path.join(dir, file + ".lock"), "");
   const asked = Date.now();
-  const slot = hosts.reserve("https://two.example", 1000, 0);
+  assert.throws(() => hosts.reserve("https://two.example", 1000, 0), hosts.SpacingError, "a busy lock refuses an unrecorded reservation");
   assert.equal(fs.readFileSync(path.join(dir, file), "utf8"), before, "unchanged without the lock");
-  assert.ok(slot >= asked + 900, "one spacing after what the file shows");
+  assert.ok(Date.now() >= asked + 900, "the busy lock waits briefly before refusing");
   fs.rmSync(path.join(dir, file + ".lock"));
 });
 

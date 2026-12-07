@@ -19,9 +19,10 @@ import { loadAnchoringMode, loadCalendars } from "./config.js";
 import { cooldownLeft, setCooldown } from "./cooldown.js";
 import { FetchError, Refused } from "./errors.js";
 import * as ots from "./ots.js";
+import { releaseLock, takeLock } from "./ownedlock.js";
 import * as saved from "./saved.js";
 import { safeFetch } from "./safety.js";
-import { NOFOLLOW, NONBLOCK, checkSub, isPrivate, listLogs, ownFile, pageLog, profileName, readHome, readJson, readOwnedFile, subDir, writeJson } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, checkSub, isPrivate, listLogs, ownFile, pageLog, profileName, readHome, readJson, readOwnedFile, subDir, writeJson } from "./store.js";
 import { NOTICE } from "./types.js";
 
 export const BATCH_VERSION = 1;
@@ -31,6 +32,7 @@ const MAX_BATCH_FILE = 8 * 1024 * 1024;
 const MAX_OTS = 64 * 1024; // a stored proof from the root (calendar answers are at most 10 KB each)
 const MAX_ANSWER = 10_000; // what the official client reads from a calendar
 const MAX_UPGRADE_REQUESTS = 200; // per run
+const MAX_CALENDAR_ANSWERS = 256; // local endpoint/message records per batch
 const BITCOIN_RETRY_DAYS = 14; // a calendar's unchecked claim must not stop other allowed calendars early
 const BITCOIN_CAVEAT = "A calendar's report is not checked against Bitcoin here. To check it, run tiresias receipts verify and follow its last step, or use the official ots verify.";
 const MAX_BUNDLE = 16 * 1024 * 1024;
@@ -54,6 +56,7 @@ export interface Leaf {
   snapshot?: string; // a snapshot: its id
 }
 export type CalendarResult = { url: string; result: "pending" | "failed"; reason?: string };
+export type CalendarAnswer = { uri: string; message_hex: string };
 export interface Batch {
   v: number;
   id: string; // the root, hex
@@ -62,6 +65,7 @@ export interface Batch {
   leaves: Leaf[]; // in tree order
   ots: string; // base64: the OpenTimestamps proof starting at the root
   calendars: CalendarResult[];
+  calendar_answers?: CalendarAnswer[]; // only this endpoint's own validated Bitcoin-bearing upgrade replies
   status: "pending" | "complete";
   bitcoin: number[]; // block heights, once complete
   upgraded_at: string | null;
@@ -111,6 +115,7 @@ function pathOps(salt: Buffer, steps: Step[]): ots.Op[] {
 // ---- the store ----
 
 const anchorsDir = (create: boolean): string | null => subDir("anchors", create);
+const answerKey = (a: CalendarAnswer): string => `${a.uri}\n${a.message_hex}`;
 
 function shapeOk(b: unknown): b is Batch {
   const o = b as Batch;
@@ -119,6 +124,19 @@ function shapeOk(b: unknown): b is Batch {
   if (typeof o.ots !== "string" || o.ots.length > MAX_OTS * 2 || (o.status !== "pending" && o.status !== "complete")) return false;
   if (!Array.isArray(o.bitcoin) || o.bitcoin.length > 64 || !o.bitcoin.every((h) => Number.isSafeInteger(h) && h >= 0)) return false;
   if (!Array.isArray(o.calendars) || o.calendars.length > 8) return false;
+  if (o.calendar_answers !== undefined) {
+    if (!Array.isArray(o.calendar_answers) || o.calendar_answers.length > MAX_CALENDAR_ANSWERS) return false;
+    const seen = new Set<string>();
+    for (const a of o.calendar_answers) {
+      // Match the OTS reader's 1,000-byte URI and 4,096-byte message limits. Reject
+      // duplicates instead of allowing malformed local metadata to suppress requests.
+      if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.uri !== "string" || a.uri.length > 1000 || !/^[A-Za-z0-9._\-/:]+$/.test(a.uri) ||
+          typeof a.message_hex !== "string" || a.message_hex.length > 8192 || a.message_hex.length % 2 !== 0 || !/^[0-9a-f]+$/.test(a.message_hex)) return false;
+      const key = answerKey(a);
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+  }
   if (!Array.isArray(o.leaves) || o.leaves.length < 1 || o.leaves.length > MAX_LEAVES) return false;
   for (const l of o.leaves) {
     if (!l || typeof l !== "object" || typeof l.fp !== "string" || !HEX64.test(l.fp) || typeof l.salt !== "string" || !HEX64.test(l.salt)) return false;
@@ -222,7 +240,7 @@ function continuation(): Continuation {
 function saveContinuation(part: Continuation): void {
   const d = anchorsDir(true)!;
   checkSub(d);
-  writeJson(path.join(d, "continuation"), { ...continuation(), ...part });
+  writeJson(path.join(d, "continuation"), { ...continuation(), ...part }, false);
 }
 
 // Byte offsets make resumption independent of how many already-anchored records came before it.
@@ -375,14 +393,15 @@ export interface UpgradeReport {
   completed: number; // checked batches with a calendar's Bitcoin claim (not verified)
   still_pending: number;
   not_listed: number; // pending attestations naming a calendar not on the list (never asked)
-  failed: number; // requests that failed or answered something unusable
+  failed: number; // requests or batch saves that failed validation or could not complete
+  locked_batches: string[]; // filenames only; saving skipped because the lock is held
   batches_not_checked: number; // batch files left beyond this run's scan/request budget
   requests_not_asked: number; // pending attestations left in a partially checked batch
   scan_incomplete: boolean;
 }
 
 async function upgradeAll(limits: ScanLimits = {}): Promise<UpgradeReport> {
-  const rep: UpgradeReport = { batches: 0, completed: 0, still_pending: 0, not_listed: 0, failed: 0, batches_not_checked: 0, requests_not_asked: 0, scan_incomplete: false };
+  const rep: UpgradeReport = { batches: 0, completed: 0, still_pending: 0, not_listed: 0, failed: 0, locked_batches: [], batches_not_checked: 0, requests_not_asked: 0, scan_incomplete: false };
   const mine = loadCalendars();
   let budget = limits.upgradeRequests ?? MAX_UPGRADE_REQUESTS;
   const files = [...batchFiles()].sort();
@@ -413,14 +432,17 @@ async function upgradeAll(limits: ScanLimits = {}): Promise<UpgradeReport> {
       continue;
     }
     let changed = false;
+    const answers = new Map((b.calendar_answers ?? []).map(a => [answerKey(a), a]));
+    const learned: CalendarAnswer[] = [];
     const pending = ots.attestations(stamp).filter((p) => p.att.kind === "pending");
-    const canAsk = (p: typeof pending[number]) => p.att.kind === "pending" && !hasBitcoin(p.node).length && upgradeAllowed(p.att.uri, mine);
+    const recorded = (p: typeof pending[number]) => p.att.kind === "pending" && answers.has(answerKey({ uri: p.att.uri, message_hex: p.msg.toString("hex") }));
+    const canAsk = (p: typeof pending[number]) => p.att.kind === "pending" && !recorded(p) && upgradeAllowed(p.att.uri, mine);
     if (hasBitcoin(stamp).length && (!retryClaim || !pending.some(canAsk))) continue;
     rep.batches++;
     const first = cursor && path.basename(file) === cursor.file ? cursor.att : 0;
     for (let i = first; i < pending.length; i++) {
       const p = pending[i];
-      if (p.att.kind !== "pending" || hasBitcoin(p.node).length) continue;
+      if (p.att.kind !== "pending" || recorded(p)) continue;
       if (!upgradeAllowed(p.att.uri, mine)) {
         rep.not_listed++;
         continue;
@@ -443,24 +465,60 @@ async function upgradeAll(limits: ScanLimits = {}): Promise<UpgradeReport> {
         const trial = ots.parse(root, before);
         ots.merge([...ots.nodes(trial)].find((n) => n.msg.equals(p.msg))!, up);
         const after = proofBytes(trial, b.leaves.length);
-        if (!before.equals(after)) {
-          // Keep existing node references so later pending entries see answers learned in this run.
-          ots.merge(stamp, trial);
-          changed = true;
+        // Identity comes only from the request and this response, never the merged tree.
+        const answer = hasBitcoin(up).length ? { uri: p.att.uri, message_hex: p.msg.toString("hex") } : null;
+        const heights = hasBitcoin(trial);
+        const candidate: Batch = { ...b, ots: after.toString("base64"), bitcoin: heights,
+          status: heights.length ? "complete" : "pending",
+          calendar_answers: [...answers.values(), ...(answer ? [answer] : [])] };
+        if (!shapeOk(candidate)) throw new ots.OtsError("invalid upgraded batch");
+        stamp = trial;
+        changed ||= !before.equals(after);
+        if (answer) {
+          answers.set(answerKey(answer), answer);
+          learned.push(answer);
         }
       } catch {
         rep.failed++;
       }
     }
-    const heights = hasBitcoin(stamp);
-    if (heights.length) rep.completed++;
-    else rep.still_pending++;
-    if (changed) {
-      b.ots = ots.serialize(stamp).toString("base64");
-      b.bitcoin = heights;
-      b.status = heights.length ? "complete" : "pending";
-      b.upgraded_at = new Date().toISOString();
-      saveBatch(b);
+    let saveFailed = false;
+    if (changed || learned.length) {
+      // Calendar requests hold no lock. Another process may have saved new branches
+      // meanwhile: merge into its latest proof under the batch's interprocess lock.
+      const token = takeLock(file, 0);
+      if (!token) {
+        rep.failed++;
+        rep.locked_batches.push(path.basename(file));
+        saveFailed = true;
+      } else try {
+        const latest = readBatch(file);
+        if (!latest) throw new ots.OtsError("invalid upgraded batch");
+        const merged = ots.parse(root, Buffer.from(latest.ots, "base64"));
+        const before = ots.serialize(merged);
+        ots.merge(merged, stamp);
+        const after = proofBytes(merged, latest.leaves.length);
+        const heights = hasBitcoin(merged);
+        const union = new Map((latest.calendar_answers ?? []).map(a => [answerKey(a), a]));
+        for (const a of learned) union.set(answerKey(a), a);
+        if (!before.equals(after) || union.size !== (latest.calendar_answers ?? []).length) {
+          const candidate: Batch = { ...latest, ots: after.toString("base64"), bitcoin: heights,
+            status: heights.length ? "complete" : "pending", upgraded_at: new Date().toISOString(),
+            ...(union.size ? { calendar_answers: [...union.values()] } : {}) };
+          if (!shapeOk(candidate)) throw new ots.OtsError("invalid upgraded batch");
+          saveBatch(candidate);
+        }
+        stamp = merged;
+      } catch {
+        rep.failed++;
+        saveFailed = true;
+      } finally {
+        releaseLock(file, token);
+      }
+    }
+    if (!saveFailed) {
+      if (hasBitcoin(stamp).length) rep.completed++;
+      else rep.still_pending++;
     }
     if (next) break;
   }
@@ -494,8 +552,8 @@ export async function upgrade(limits: ScanLimits = {}): Promise<{ status: "ok"; 
 }
 const upgradeText = (u: UpgradeReport): string =>
   (u.batches
-    ? `${u.batches} batch(es) checked: ${u.completed} reported in a Bitcoin block by a calendar, ${u.still_pending} still pending${u.failed ? `, ${u.failed} calendar request(s) failed` : ""}${u.not_listed ? `, ${u.not_listed} naming a calendar not on the list (not asked)` : ""}.`
-    : "No pending batches checked.") + (u.completed ? ` ${BITCOIN_CAVEAT}` : "") + (u.scan_incomplete ? ` Upgrade scan incomplete: ${u.batches_not_checked} batch file(s) not checked, ${u.requests_not_asked} pending request(s) not asked in the current batch; the next run resumes here.` : "");
+    ? `${u.batches} batch(es) checked: ${u.completed} reported in a Bitcoin block by a calendar, ${u.still_pending} still pending${u.failed ? `, ${u.failed} request(s) or batch save(s) failed` : ""}${u.not_listed ? `, ${u.not_listed} naming a calendar not on the list (not asked)` : ""}.`
+    : "No pending batches checked.") + u.locked_batches.map(name => ` Skipped ${name} because its lock is held. Removing a stale ${name}.lock lets the next run save it.`).join("") + (u.completed ? ` ${BITCOIN_CAVEAT}` : "") + (u.scan_incomplete ? ` Upgrade scan incomplete: ${u.batches_not_checked} batch file(s) not checked, ${u.requests_not_asked} pending request(s) not asked in the current batch; the next run resumes here.` : "");
 // After a new batch: only earlier batches are worth a word (v0.9 rehearsal: "No pending batches." right after
 // "It is pending" read as a contradiction).
 const earlierText = (u: UpgradeReport): string => (u.batches || u.scan_incomplete ? ` Earlier batches: ${upgradeText(u)}` : "");
@@ -695,12 +753,13 @@ export function writeBundle(bd: Bundle, folder: string, priv = false): string[] 
       const temp = path.join(folder, `.${n}.${randomBytes(16).toString("hex")}.tmp`);
       const fd = fs.openSync(temp, "wx", 0o600);
       staged.push({ temp, final: path.join(folder, n) });
-      try { fs.writeFileSync(fd, data); } finally { fs.closeSync(fd); }
+      try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     }
     for (const f of staged) {
       fs.linkSync(f.temp, f.final); // exclusive publication: never replaces a file, directory or symlink
       written.push(f.final);
     }
+    syncDirectory(folder);
   } catch (e) {
     for (const f of written) try { fs.unlinkSync(f); } catch { /* keep the first error */ }
     throw e;

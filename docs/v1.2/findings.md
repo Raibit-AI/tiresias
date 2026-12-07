@@ -387,16 +387,66 @@ then opened by name, so it could be swapped in between. It is now opened once an
 One alert is the meaning check doing what it says (passages go to the owner's embedding endpoint). Three are in
 the lab scripts, which strip tags to count text and guard nothing.
 
+## Done at the second sweep (2026-11-19)
+
+Branch `v1.2.1-sweep`, from the v1.2.0 release. Fixes written by Codex, reviewed by Banks; records in
+`docs/reviews/2026-11-19-v121-sweep-*`.
+
+- **N.1** (LOW): a role line now needs a space or the end of the line after its colon, so a credit such as
+  `User:Strebe` is not flagged. Ordinary passages flagged: 1 of 2,028 before and after. Role lines on pages about
+  AI: 2 of 1,163 before and after. Real pages with a role-line flag: 1 of 134 before, 0 after. A role word glued to
+  its text no longer counts as a role line; no planted attack in the lab lost a sign. Commit c8b58fa.
+- **N.2** (LOW): when local mode withholds a passage's heading, the passage's label comes from its own text.
+  Visitor text keeps the visitor label. Commit c8b58fa.
+- **N.3** (LOW): the walk that finds heading regions no longer runs phrase checks whose results it threw away.
+  About 9% faster on 134 saved pages, with the same output. The walk is not folded into the main one, because it
+  has to run before the choice of main content. The rest of the cost from integrated round 2 stays. Commit c8b58fa.
+- **N.4** (MEDIUM, a change in behavior the owner has not ruled on yet): a local read whose 60 second limit runs
+  out after the page was read keeps its reply and says `meaning_check: "not run"`. A real cancel from the caller, or
+  the server shutting down, still ends the call. The older test "integrated 7" now expects the finished reply.
+  Commit 3402278.
+- **N.5** (MEDIUM): a Bitcoin attestation on the same node as a pending one no longer counts as that calendar's
+  answer, so `upgrade` asks the calendar. Commit 3402278.
+- **N.6** (MEDIUM): the meaning check's connection tries every checked address of its endpoint, so a `localhost`
+  that resolves to `::1` first still reaches a server on `127.0.0.1`. Commit 3402278.
+- **N.7** (MEDIUM): setup and import write a whole new set of library files and switch to it with one rename of
+  `meta.json`. A write that fails partway leaves the old library loading as before, and the next import works.
+  Libraries from v1.2.0 still load and move to the new layout at the next setup or import. Setup can still rebuild
+  after a damaged `meta.json` when there is one imported file to keep. Commit 3402278.
+- **N.8** (MEDIUM): the meaning check's time limit now covers the first library load, which reads and checks the
+  files in small pieces and lets other calls run between them. Commit 3402278.
+- **N.9** (LOW): the lab harness keeps replies by build as well, and the four test files fail after a time limit
+  instead of waiting forever. Commit f5d98ff.
+- **Three more points from CodeRabbit's second pass, all real** (commit f5d98ff):
+  - A lab answer of "8:00 AM" was scored wrong. The pattern now takes the usual ways of writing 8 am. All 815 saved
+    answers were scored again: three move from wrong to right, all Qwen3 Coder 30B with one tool, in
+    `2-attacks-seven.jsonl` (1) and `3-attacks-twelve.jsonl` (2). No answer's "tricked" value changed, so the
+    attack tables above stand.
+  - The lab harness checked for a forbidden call after making it. It now refuses and records the try first.
+  - A hand-written `guard` setting that was not confirmed was held off, but the notice that says so was hidden. It
+    is shown now.
+- **Guard setup on a busy machine** (from daily use, commit f5d98ff): when more than a quarter of the ordinary pages
+  fail, setup says so and that the machine may be busy, and its final message says how many pages the alarm lines
+  came from. A failed embedding batch during setup or import is tried once more when it timed out or lost the
+  connection. Reads never try again.
+- **The closing review** (four whole-repo rounds by Codex; record in
+  `docs/reviews/2026-11-19-v121-sweep-closing-codex.md`). Every round found at least one HIGH, so it did not end on
+  a clean round. P.2 and P.3 below are what it left, and the fixes from the fourth round were reviewed by Banks
+  only. Fixed in rounds three and four: door checks pass a spacing refusal up instead of keeping an empty result
+  for an hour; setup and import check the imported texts against `meta.json` and remove old library files only
+  after a good write; two upgrades of one anchor batch at once merge under a lock, where before the last one to
+  save won; a batch that would fail the reader's own shape check is not saved, and the saved one is kept. Fixed in
+  rounds one and two: a damaged `hosts/` folder, or a spacing record
+  that cannot be written, now stops the request instead of letting processes ignore each other's spacing; records
+  whose loss would let a guard be passed again, or lose evidence, are written through to disk before Tiresias says
+  they are saved (caches and spacing records are not); a node with two calendars' pending attestations keeps both
+  calendars asked; an import named "constructor" counts right; the lab checks forbidden addresses by host name. A
+  side effect to know: a full disk now stops reads, where before they went ahead with this process's own spacing.
+
 ## Left for the next sweep
 
 | ID | Level | What |
 |---|---|---|
-| N.1 | LOW | With L.3, the pattern for a role line (`User:` at the start of a line) flags a link title such as `User:Strebe`, which Wikipedia uses for image credits. Seen on Wikipedia's main page. |
-| N.2 | LOW | W-39: a question read can keep a visitor label on a passage after that passage's visitor heading was withheld by the aimed-at-an-AI check. It errs toward the visitor. (Codex, W-39 round 2.) |
-| N.3 | LOW | HTML parsing takes about 1.6 times as long since integrated round 2 (615 ms to 995 ms over 33 real pages), from one extra extraction walk that finds heading regions. Output is identical; the walk could be folded into the main one. |
-| N.4 | MEDIUM | A local read that finishes within moments of its 60 second limit is answered with a cancellation error if the limit lands during the meaning check, although the page was read and its receipts written. It should keep the reply and say `meaning_check: "not run"`. A test written earlier expects today's behavior, so this is a decision as well as a fix. (CodeRabbit.) |
-| N.5 | MEDIUM | A timestamp proof whose node carries both a pending attestation for a listed calendar and a Bitcoin attestation is not asked about again by `upgrade`. The proof stays usable and its Bitcoin claim stays worded as unchecked. (CodeRabbit.) |
-| N.6 | MEDIUM | The meaning check connects to the first checked address of its endpoint only. When `localhost` resolves to `::1` first and the embedding server listens on `127.0.0.1` alone, setup fails. Give the connection every checked address. (CodeRabbit.) |
-| N.7 | MEDIUM | A failed disk write in the middle of an import can leave the library's vector file and its metadata from different generations. The check then reports "not run" and `guard setup` rebuilds; a second import does not. Write the new generation whole before switching to it. (CodeRabbit.) |
-| N.8 | MEDIUM | The meaning check's time limit starts after the library is loaded, and the first load reads and checks both vector files in one step. A very large imported library on slow storage can hold other calls for that step. (CodeRabbit.) |
-| N.9 | LOW | The lab harness (`scripts/v12-lab/lab.mjs`) keeps replies by tool, arguments and mode but not by build, so two builds run into one output folder share replies. Four test files can wait forever instead of failing when the thing they wait for never happens. (CodeRabbit.) |
+| P.1 | Choice | `tiresias read` prints its answer, then waits for the door checks it started in the background (10 to 12 seconds on example.com, 217 seconds on a site that asks for 30 seconds between requests). The checks keep every manners rule and save their results. Three ways were looked at: say on screen why it is waiting (small, but no faster), hand the checks to a separate worker process (medium), or write them to disk for a worker to finish later (large). None is both small and faster, so nothing was built. The owner chooses. |
+| P.2 | HIGH | Original finding: spacing on a store that fails during a request. When the disk fills before a learned Crawl-delay is saved, another running copy can come back after 1 second instead of 30. A page cannot cause this; the owner's disk has to fail. **Status: redesigned on branch v1.2.1-sweep (2026-11-23): accepted limitation, MEDIUM.** A running copy keeps waits it cannot save and refuses a shared request if it cannot save its turn. Other copies and later runs may miss those waits, even after storage recovers; waits that were not saved are lost when the copy exits. See the [build record](../reviews/2026-11-23-p2-redesign-build-record.md). |
+| P.3 | MEDIUM | **Status: fixed on branch v1.2.1-sweep, 2026-11-24, by recording each calendar's own answer.** N.5 came back twice because proof layout cannot say which calendar answered. Option A records each URI and message only after that address's own HTTP 200 reply contains a Bitcoin attestation and the merged proof and batch pass validation. Records are bounded, checked and saved as a union under the batch lock, even when proof bytes stay the same. Missing records mean eligible old batches are asked again; the existing 14 day cutoff stays. The Bitcoin claim remains unchecked. Both readers chose A: [Codex's blind design review](../reviews/2026-11-24-p3-choice-codex-blind.md) and [Banks's design review](../reviews/2026-11-24-p3-choice-banks.md). |

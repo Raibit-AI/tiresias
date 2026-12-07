@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // N-06: obey the site. robots.txt per RFC 9309, for the user agent "Tiresias".
 import { cooldownLeft, cooldownSeconds, setCooldown } from "./cooldown.js";
-import { FetchError, PaymentRequired, Refused, Walled } from "./errors.js";
-import { spacingMs } from "./hosts.js";
+import { FetchError, PaymentRequired, Refused, Walled, type ConnectionFailure } from "./errors.js";
+import { SpacingError, spacingMs } from "./hosts.js";
 import { LruMap, MAX_HOSTS } from "./lru.js";
 import { Turns, noteDelay } from "./queue.js";
 import { READ_SLACK, WIRE_EXTRA, callCache, currentSignal, safeFetch } from "./safety.js";
@@ -240,6 +240,15 @@ export async function getRobots(origin: string): Promise<Robots> {
 
 const ROBOTS_MAX = 512 * 1024; // the most of a robots.txt that is read
 
+const CONNECTION_REASONS: Record<ConnectionFailure, string> = {
+  certificate: "the site's security certificate could not be verified",
+  dns: "the site's address could not be found",
+  timeout: "the connection took too long to answer",
+  reset: "the connection was cut off",
+  refused: "the connection was refused",
+  unreachable: "the network could not be reached",
+};
+
 async function fetchRobots(origin: string): Promise<Robots> {
   const left = cooldownLeft(origin);
   if (left > 0) // never refresh robots.txt while the site has asked us to wait
@@ -362,8 +371,11 @@ async function fetchRobots(origin: string): Promise<Robots> {
     }
     // A blocked address is a safety refusal, not a robots problem. Pass it up.
     if (!(e instanceof FetchError)) throw e;
+    if (e instanceof SpacingError) throw e; // local store damage: stop door checks and never cache a site denial
     if (e.code === "cancelled" || e.code === "budget") throw e; // budget: a render's own limit (Codex round 5), never cached as "assume no"
-    robots = closed("robots.txt could not be fetched (the site did not answer, or this computer is offline), so Tiresias assumes the site says no.", 60_000);
+    const kind = e.code === "timeout" ? "timeout" : e.connectionFailure;
+    const reason = kind ? CONNECTION_REASONS[kind] : "the connection failed for an unknown reason";
+    robots = closed(`robots.txt could not be fetched because ${reason}. This is a connection failure, not the site's rules, so Tiresias assumes the site says no.`, 60_000);
   }
   } finally {
     turns.giveBack();

@@ -17,7 +17,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readItem, removeItem, writeItem } from "./itemfiles.js";
-import { cliSafeId, isPrivate, subDir } from "./store.js";
+import { syncDirectory, cliSafeId, isPrivate, subDir } from "./store.js";
 import { parseTarget } from "./translate.js";
 import { TiresiasError } from "./errors.js";
 
@@ -150,6 +150,7 @@ export function claim(id: string, keepDays: number, now = Date.now()): Claim | n
   const name = `.claimed-${id}.${String(Date.now()).padStart(13, "0")}.${randomBytes(8).toString("hex")}`;
   try {
     fs.renameSync(path.join(d, id + ".json"), path.join(d, name));
+    syncDirectory(d);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; // another resume claimed it first
     throw e;
@@ -167,6 +168,7 @@ export function release(c: Claim, solved: boolean): void {
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
   }
+  syncDirectory(d); // persist the restored ticket before removing its claim name
   removeItem(d, c.name);
 }
 function restoreStale(d: string, now: number): void {

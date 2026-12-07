@@ -10,18 +10,20 @@ import { cooldownSeconds } from "./cooldown.js";
 import { FLAG_TEXT, mimeOf, type FileFlag, type ReadAs } from "./files.js";
 import { cachedDoors, noStore, probeOrigin, summarize, type OriginDoors } from "./doors.js";
 import { FetchError, TiresiasError } from "./errors.js";
+import { SpacingError } from "./hosts.js";
 import { politeFetch } from "./fetcher.js";
 import { after304, fromResponse, isFresh } from "./freshness.js";
-import { shown, type Passage } from "./reader.js";
+import { shown, STRUCTURED_HEADING, type Passage } from "./reader.js";
 import { fencedText } from "./preformatted.js";
 import { PageTooComplex, runUntrusted } from "./sandbox.js";
 import { OVERLAY_TEXT, RENDERED_TEXT, RENDER_TEXT, loadRenderMode, looksLikeShell, renderHtml, type RenderMode, type RenderTop } from "./render.js";
 import type { Change, DiffResult } from "./diff.js";
 import * as receipts from "./receipts.js";
 import { checkAllowed } from "./rules.js";
-import { parseSafeUrl, throwIfCancelled, type RawResponse, type SafeFetchOptions } from "./safety.js";
+import { isPageStatus, parseSafeUrl, throwIfCancelled, type RawResponse, type SafeFetchOptions } from "./safety.js";
 import * as needs from "./needs.js";
-import { cachePath, isPrivate, readJson, removeCache, sha256, writeJson } from "./store.js";
+import { cachePath, isPrivate, readJson, removeCache, sha256, stampProfile, writeJson } from "./store.js";
+import { notice } from "./confirm.js";
 import { PARSER_VERSION, jsonBytes, type AvailableDoors, type Door, type Envelope, type Flag, type ParsedPage, type Receipt } from "./types.js";
 import { detectWall, parsePrice, type WallInfo } from "./walls.js";
 import { stampLanguage, type PageLanguage } from "./lang.js";
@@ -29,7 +31,7 @@ import { fitTranslation, translateReply } from "./translate.js";
 import { saveSnapshot, savePolicy, savedText, type SaveInput, type SavedReason, type SavedTop } from "./saved.js";
 export { stampLanguage } from "./lang.js";
 
-import { BUDGET, CallMeta, DIFF_OMITTED, LABEL_BYTES, DiffState, MAX_AGENT, NO_BASELINE, NO_STORE_DIFF, OLD_READER, OTHER_SOURCE, Opts, Serve, Tool, Uc, env, fitEnvelope, wallEnv } from "./envelope.js";
+import { BUDGET, SECTION_OUTER_BYTES, CallMeta, DIFF_OMITTED, LABEL_BYTES, DiffState, MAX_AGENT, NO_BASELINE, NO_STORE_DIFF, OLD_READER, OTHER_SOURCE, Opts, Serve, Tool, Uc, env, fitEnvelope, wallEnv } from "./envelope.js";
 import { fileOptions, fileWarning } from "./filereply.js";
 import { CacheEntry, type RenderInspection } from "./pagecache.js";
 
@@ -41,7 +43,7 @@ const inspectionCodes = ({ walls, hidden_text, overlay, markers_uninspected }: R
 });
 
 // Things decided by status code and headers alone, before looking at content.
-// Returns null for a plain 200.
+// Returns null for a page status without a header wall.
 export function earlyOutcome(url: string, res: RawResponse): Envelope | null {
   const w = detectWall({ status: res.status, headers: res.headers }); // cf-mitigated applies to ANY status, including 200
   if (w) return wallEnv(url, w, res.url, { final_url: res.url });
@@ -59,7 +61,7 @@ export function earlyOutcome(url: string, res: RawResponse): Envelope | null {
       uc: { final_url: res.url, retry_after: ra?.slice(0, 200) },
     });
   }
-  if (res.status !== 200) return env(url, "error", { message: `The site answered HTTP ${res.status}.`, uc: { final_url: res.url } });
+  if (!isPageStatus(res.status)) return env(url, "error", { message: `The site answered HTTP ${res.status}.`, uc: { final_url: res.url } });
   return null;
 }
 
@@ -86,7 +88,7 @@ export const looksHtml = (contentType: string | null | undefined, body: string):
 export async function parsePage(read: ReadAs, body: string, bytes: Buffer | undefined, url: string, fileFlags: FileFlag[] = [], wallCheck = false, lang?: string | null, rendered?: Rendered, secrets?: import("./echo.js").Secrets) {
   const job = parseJob(read, body, bytes, url, wallCheck, lang, rendered);
   if (job.op === "pdf" && secrets) job.secrets = secrets;
-  const r = await runUntrusted<{ parsed: ParsedPage; wall: WallInfo | null }>(job, job.op === "pdf" ? Infinity : body.length);
+  const r = await runUntrusted<{ parsed: ParsedPage; wall: WallInfo | null; has_script_element: boolean }>(job, job.op === "pdf" ? Infinity : body.length);
   // What the response said against what it is goes first, so the shield's cap never pushes it out.
   if (fileFlags.length) r.parsed.flags = [...fileFlags.map((f): Flag => ({ type: f, snippet: "", detail: FLAG_TEXT[f] })), ...r.parsed.flags];
   return r;
@@ -150,13 +152,13 @@ async function refreshLanguage(parsed: ParsedPage, header: string | null): Promi
   return { ...parsed, language };
 }
 
-export function paginate<T>(items: T[], size: (t: T) => number, page: number, budget: number): { slice: T[]; pages: number } {
+export function paginate<T>(items: T[], size: (t: T) => number, page: number, budget: number, ownPage?: (t: T) => boolean): { slice: T[]; pages: number } {
   const pages: T[][] = [];
   let cur: T[] = [];
   let bytes = 0;
   for (const it of items) {
     const sz = size(it);
-    if (cur.length && bytes + sz > budget) {
+    if (cur.length && (bytes + sz > budget || ownPage?.(it) || ownPage?.(cur[cur.length - 1]))) {
       pages.push(cur);
       cur = [];
       bytes = 0;
@@ -170,9 +172,37 @@ export function paginate<T>(items: T[], size: (t: T) => number, page: number, bu
 
 export const len = jsonBytes; // every page budget counts UTF-8 bytes of the JSON sent
 
+// Default section replies can outgrow a page through link markers alone. Keep exact
+// shown substrings, preferring whitespace. Numeric link markers are indivisible,
+// and the fallback advances by whole Unicode code points, including without spaces.
+function sectionPieces(text: string, firstBudget: number, laterBudget: number): string[] {
+  const pieces: string[] = [];
+  let start = 0, at = 0, cut = 0, bytes = 2, budget = firstBudget; // JSON string quotes
+  while (at < text.length) {
+    const ch = (text[at] === "[" ? /^\[\d+\]/.exec(text.slice(at, at + 32))?.[0] : undefined)
+      ?? String.fromCodePoint(text.codePointAt(at)!);
+    const cost = len(ch) - 2;
+    if (at > start && bytes + cost > budget) {
+      const end = cut > start ? cut : at;
+      pieces.push(text.slice(start, end));
+      start = at = cut = end;
+      bytes = 2;
+      budget = laterBudget;
+      continue;
+    }
+    if (at > start && /\s/u.test(ch)) cut = at;
+    // As with paginate's oversized first item, even a receipt larger than the
+    // soft budget keeps its first complete code point (or marker) on this page.
+    bytes += cost;
+    at += ch.length;
+  }
+  pieces.push(text.slice(start));
+  return pieces;
+}
+
 // `written_by` (W-39, local mode only): who wrote each part shown, on a page where visitor text was found; `label`:
 // the owner's written_by setting is on, so the reply carries it.
-export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc: Uc; receipts: Receipt[]; error?: string; written_by?: number[]; section_visitor?: [number, number, number?][]; heading_visitor?: number; label?: boolean }> {
+export async function buildContent(entry: CacheEntry, opts: Opts, sectionReply?: (uc: Uc, rs: Receipt[]) => Envelope): Promise<{ uc: Uc; receipts: Receipt[]; error?: string; written_by?: number[]; section_visitor?: [number, number, number?][]; heading_visitor?: number; passage_text_visitor?: number[]; label?: boolean }> {
   const p = entry.parsed;
   // Receipt measurement repeats the final URL for every unit, on the main thread (as in tabs.ts).
   const receiptUnits = opts.section === undefined ? p.sections.length : (p.sections.find((s) => s.n === opts.section)?.blocks.length ?? 0);
@@ -201,12 +231,14 @@ export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc:
     let used = 0;
     const found = await runUntrusted<Passage[]>({ op: "search", parsed: p, question: opts.question, k: 5 }, p.searchable_chars + opts.question.length); // the question counts too (round 84)
     const by: number[] = [];
+    const textBy: number[] = [];
     for (const hit of found) {
-      const { visitor, ...x } = hit; // the reader's mark never goes out as is
+      const { visitor, text_visitor, ...x } = hit; // the reader's marks never go out as is
       const cost = local ? len(x) + labelCost : len(x) + len(rc(x.text, x.section)) + (labelled(x.section) ? 0 : len(rc(x.heading, x.section)));
       if (passages.length && used + cost > textBudget) break;
       passages.push(x);
       by.push(visitor ?? 0);
+      textBy.push(text_visitor ?? 0);
       used += cost;
     }
     // Every returned fact is covered: each passage, and each distinct heading shown with one.
@@ -219,7 +251,7 @@ export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc:
       }
       rs.push(rc(x.text, x.section));
     }
-    return { uc: { ...base, question: opts.question.slice(0, 500), passages }, receipts: rs, ...(visitorPage && by.length ? { written_by: by, label } : {}) };
+    return { uc: { ...base, question: opts.question.slice(0, 500), passages }, receipts: rs, ...(visitorPage && by.length ? { written_by: by, passage_text_visitor: textBy, label } : {}) };
   }
   if (opts.section !== undefined) {
     const s = p.sections.find((x) => x.n === opts.section);
@@ -241,9 +273,49 @@ export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc:
     });
     const overhead = local && opts.localSectionBytes ? opts.localSectionBytes({ ...base, cached_at: entry.fetched_at,
       section: { n: s.n, heading: s.heading, text: "", page: units.length, pages: units.length } }, label) : labelCost;
-    const pg = paginate(units, (b) => local && opts.localTextBytes ? opts.localTextBytes(b.text) + 4
-      : len(b.text) + (local ? 0 : len(rc(b.source.text, s.n))) + 4, page, textBudget - overhead);
-    const rs = [...new Set(pg.slice.map(b => b.source))].map(b => rc(b.text, s.n));
+    // Only default-mode section replies slice shown text. A piece occupies its own
+    // page, so joining blocks cannot insert blank lines into the original presentation.
+    // The first piece alone carries the unchanged source receipt.
+    const unitSize = (b: typeof units[number]) => local && opts.localTextBytes ? opts.localTextBytes(b.text) + 4
+      : len(b.text) + (local ? 0 : len(rc(b.source.text, s.n))) + 4;
+    // Locate each unit exactly as HEAD did, including its oversized-first-item
+    // rule. The soft budget must never decide whether shown text is sliced.
+    let headPage = 1, headUsed = 0, headItems = 0;
+    const headPages = units.map(b => {
+      const bytes = unitSize(b);
+      if (headItems && headUsed + bytes > textBudget - overhead) { headPage++; headUsed = headItems = 0; }
+      headUsed += bytes;
+      headItems++;
+      return headPage;
+    });
+    const settingsNotice = !local ? notice(Date.now(), false) : undefined;
+    const sectionBytes = (text: string, receipt: boolean, b: typeof units[number], at: number, pages: number) => {
+      const uc = { ...(at === 1 ? base : { final_url: entry.final_url }), section: { n: s.n, heading: s.heading, text, page: at, pages } };
+      const rs = [...(at === 1 ? titleReceipt : []), ...(s.generated ? [] : [rc(s.heading, s.n)]), ...(receipt ? [rc(b.source.text, s.n)] : [])];
+      const e = sectionReply ? sectionReply(uc, rs) : env(entry.url ?? entry.final_url, "ok", {
+        door: entry.door, door_detail: entry.door_detail, fetched_at: fetchedAt,
+        flags: p.flags, flags_dropped: p.flags_dropped, uc, receipts: rs,
+      });
+      if (!sectionReply) stampLanguage(e, p.language);
+      return len(stampProfile(settingsNotice ? { ...e, settings_notice: settingsNotice } : e));
+    };
+    // Upper bound on the number of pieces, used only to reserve page-number
+    // digits after a unit has already failed the exact unsliced size check.
+    const maxPages = units.reduce((n, b) => n + b.text.length, units.length);
+    const pagedUnits = units.flatMap((b, i) => {
+      const receiptBytes = local ? 0 : len(rc(b.source.text, s.n));
+      if (local || sectionBytes(b.text, true, b, headPages[i], headPage) <= BUDGET.hardLimit - SECTION_OUTER_BYTES) return [{ ...b, receipt: true, ownPage: false }];
+      // packResult (mcp.ts) rejects serialized JSON above 100,000 UTF-8 bytes.
+      // Reserve outer additions, then subtract the real empty-text envelope, including every receipt and
+      // metadata field; +2 restores the JSON string quotes sectionPieces counts.
+      const firstRoom = BUDGET.hardLimit - SECTION_OUTER_BYTES - sectionBytes("", true, b, headPages[i], maxPages) + 2;
+      const laterRoom = BUDGET.hardLimit - SECTION_OUTER_BYTES - sectionBytes("", false, b, maxPages, maxPages) + 2;
+      return sectionPieces(b.text, Math.min(textBudget - receiptBytes - 4, firstRoom), Math.min(textBudget - 4, laterRoom))
+        .map((text, i) => ({ text, source: b.source, receipt: i === 0, ownPage: true }));
+    });
+    const pg = paginate(pagedUnits, (b) => local && opts.localTextBytes ? opts.localTextBytes(b.text) + 4
+      : len(b.text) + (local || !b.receipt ? 0 : len(rc(b.source.text, s.n))) + 4, page, textBudget - overhead, b => b.ownPage);
+    const rs = [...new Set(pg.slice.filter(b => b.receipt).map(b => b.source))].map(b => rc(b.text, s.n));
     rs.unshift(...(page === 1 ? titleReceipt : []), ...(s.generated ? [] : [rc(s.heading, s.n)])); // the heading is returned on every page (a generated label is not a quote)
     const texts = pg.slice.map(b => b.text);
     const spans: [number, number, number?][] = [];
@@ -288,10 +360,11 @@ export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc:
       pages: local ? out.pages : Math.max(out.pages, links.pages, forms?.pages ?? 1), // local replies list no links or forms
       section_count: p.sections.length,
       links_omitted: p.links_omitted,
+      ...(p.links_omitted ? { links_note: "Link occurrences were omitted because an address or the kept link list exceeded its safety limit. See links_omitted. Kept links are paged. A batch named in dropped_for_size is not on any page." } : {}),
       structured: p.structured_count || p.structured_skipped
         ? { count: p.structured_count, types: p.structured_types, skipped: p.structured_skipped, note: "See the '(structured data)' section." }
         : undefined,
-      hint: "Call read again with section N for full text, question for quoted passages, or page for more of the outline.",
+      hint: "Call read again with section N for full text, question for quoted passages, or page for more of the outline, links or forms.",
     },
     receipts: rs,
   };
@@ -299,6 +372,33 @@ export async function buildContent(entry: CacheEntry, opts: Opts): Promise<{ uc:
 
 // The fixed note on a read of an empty JavaScript shell that was not rendered (local mode looks for it: local.ts).
 export const SHELL_NOTE = "This page looks like a JavaScript-only shell. Ask for rendering to read its content.";
+
+const THIN_TEXT_CHARS = 600; // Allow a few hundred characters of menu/byline text, but not a full page of prose.
+const THIN_BODY_BLOCK_CHARS = 200; // An unlinked paragraph of this size is evidence of readable body text.
+const THIN_COMPLETE_BLOCK_CHARS = 80; // With no links or forms, a short plain paragraph can be the whole page.
+const THIN_PDF_LINK_COUNT = 1; // A sole kept link supports a file-content guess without choosing among destinations.
+const THIN_SCRIPT_NOTE = "Little readable text was found. This page has scripts and may need JavaScript to show its content. Ask for rendering if the owner allows it, or try a question read or the listed doors or links.";
+const THIN_LINKS_NOTE = "Little readable text was found alongside the listed links; this may be mostly navigation. Try a question read or the listed doors or links.";
+const THIN_PDF_NOTE = "Little readable text was found. The content may be in the linked PDF file; try the listed PDF link.";
+const THIN_FORMS_NOTE = "Little readable text was found alongside the listed forms. The content may require using a form; try a question read or the listed doors or links.";
+const THIN_UNKNOWN_NOTE = "Little readable text was found; this read may have missed content. Try rendering if the owner allows it, a question read, or the listed doors or links.";
+
+// A hint about the parsed page, not a claim that the page is empty. Keep authored headings and
+// substantial unlinked paragraphs out: small complete pages must not gain a thin-read diagnosis.
+function thinReadNote(entry: CacheEntry): string | undefined {
+  if (entry.door_detail !== "html" && entry.door_detail !== "html+json-ld") return;
+  const p = entry.parsed;
+  const sections = p.sections.filter(s => !(s.generated && s.heading === STRUCTURED_HEADING));
+  const bodyBlockChars = p.links.length || p.forms?.length ? THIN_BODY_BLOCK_CHARS : THIN_COMPLETE_BLOCK_CHARS;
+  if (p.text_chars >= THIN_TEXT_CHARS || sections.some(s => !s.generated ||
+    s.blocks.some(b => b.marks.length === 0 && b.text.length >= bodyBlockChars))) return;
+  // Only a sole kept PDF link supports this more specific guess; omitted links leave it uncertain.
+  if (p.links.length === THIN_PDF_LINK_COUNT && !p.links_omitted && /\.pdf$/i.test(p.links[0].url.split(/[?#]/, 1)[0])) return THIN_PDF_NOTE;
+  if (entry.has_script) return THIN_SCRIPT_NOTE;
+  if (p.forms?.length) return THIN_FORMS_NOTE;
+  if (p.links.length) return THIN_LINKS_NOTE;
+  return THIN_UNKNOWN_NOTE;
+}
 
 export const FORMS_HINT =
   "Forms are listed as fields (hidden ones by name only). To see exactly what a form would send, call form_preview with this url, the form's index and your values. Sending needs a permission slip, which only the owner grants from the command line; a form with not_allowed is never sent.";
@@ -414,7 +514,7 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
     Object.assign(cache, f, { redirected: res.redirected });
     meta.cache = "revalidated";
     // A 304 can carry no-store too; the stored copy is already gone (above) and is not saved again.
-    const save = () => (noStore(res.headers) ? undefined : writeJson(cacheFile, cache));
+    const save = () => (noStore(res.headers) ? undefined : writeJson(cacheFile, cache, false));
     return done(await finishPage(tool, url, cache, true, null, opts, shown, now, save, meta, { fresh: false }, noStore(res.headers), { cache: "revalidated", agent }));
   }
   const early = earlyOutcome(url, res);
@@ -442,7 +542,7 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
   const k = res.read ?? "text";
 
   // All parsing of the page runs under a hard time budget (sandbox.ts).
-  let { parsed, wall: pageWall } = await parsePage(k, res.body, res.bytes, res.url, res.fileFlags, looksHtml(ct, res.body), res.headers.get("content-language"));
+  let { parsed, wall: pageWall, has_script_element: hasScriptElement } = await parsePage(k, res.body, res.bytes, res.url, res.fileFlags, looksHtml(ct, res.body), res.headers.get("content-language"));
   throwIfCancelled();
   const hasScript = k === "html" && /<script\b/i.test(res.body);
 
@@ -469,6 +569,7 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
     if (opts.render) render = { status: "not_html" };
   } else if (wantRender && reuse) {
     parsed = await refreshLanguage(cache!.parsed, res.headers.get("content-language"));
+    hasScriptElement = false;
     renderedHash = cache!.render_hash!;
     render = cachedRender(cache!);
   } else if (wantRender) {
@@ -485,6 +586,7 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
       const wall = f?.verdict.decided ? f.verdict.wall : again.wall;
       if (wall) return renderNote(wallEnv(url, wall, res.url, { final_url: res.url }), render, meta);
       parsed = again.parsed;
+      hasScriptElement = false;
       renderedHash = renderedFingerprint(html, f?.mark);
       if (sv) renderedSave = { html, mark: rendered?.mark ?? "", complete: rendered?.complete ?? false, wallDecided: rendered?.wallDecided ?? false };
     }
@@ -516,11 +618,12 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
     const { fresh_until: _f, reuse_blocked: _b, ...rest } = cache!; // a full 200 judges freshness from scratch
     // Same bytes: the copy is kept, but how the site now describes it is taken fresh (round 83).
     // A saving read uses the fresh parse; otherwise only the current language hint needs refreshing.
-    entry = { ...rest, ...fresh, parsed: sv ? parsed : { ...rest.parsed, language: parsed.language }, ...(renderedHash && render ? { render_inspection: inspectionCodes(render) } : {}), content_type: ct, shell: looksLikeShell(parsed, hasScript) ? true : undefined, door_detail: doorDetail, redirected: res.redirected, etag: res.headers.get("etag") ?? cache!.etag, last_modified: res.headers.get("last-modified") ?? cache!.last_modified, checked_at: now };
+    entry = { ...rest, ...fresh, parsed: sv ? parsed : { ...rest.parsed, language: parsed.language }, ...(renderedHash && render ? { render_inspection: inspectionCodes(render) } : {}), content_type: ct, shell: looksLikeShell(parsed, hasScript) ? true : undefined, has_script: hasScriptElement ? true : undefined, door_detail: doorDetail, redirected: res.redirected, etag: res.headers.get("etag") ?? cache!.etag, last_modified: res.headers.get("last-modified") ?? cache!.last_modified, checked_at: now };
   } else
     entry = {
       parser: PARSER_VERSION, visitor_scopes: true, visitor_main_scopes: true, visitor_heading_text: true, url, source_url: source, final_url: res.url, door, door_detail: doorDetail, hash, content_type: ct, parsed,
       ...(looksLikeShell(parsed, hasScript) ? { shell: true as const } : {}),
+      ...(hasScriptElement ? { has_script: true as const } : {}),
       etag: res.headers.get("etag") ?? undefined,
       last_modified: res.headers.get("last-modified") ?? undefined,
       // an identical body keeps its original read time, and with it the agent that first fetched it
@@ -550,7 +653,7 @@ export async function run(tool: Tool, rawUrl: string, opts: Opts, meta: CallMeta
     }
   }
   // No-store pages are not saved (the old copy already went, above). Otherwise the new copy is saved only once the answer is built (finishPage), so a call that fails leaves nothing new behind. A private call touches no page cache at all.
-  const save = priv || keepRendered ? () => {} : () => (noStore(res.headers) ? undefined : writeJson(cacheFile, entry));
+  const save = priv || keepRendered ? () => {} : () => (noStore(res.headers) ? undefined : writeJson(cacheFile, entry, false));
   if (sv && !sv.reason)
     sv.input = {
       url, source_url: source, final_url: res.url, status: res.status, content_type: ct, read_as: k, file_flags: [...(res.fileFlags ?? [])], language_header: res.headers.get("content-language"),
@@ -581,7 +684,6 @@ export async function finishPage(
   opts: Opts, od: OriginDoors | null, now: string, persist: () => void, meta: CallMeta, diff: DiffState, notKept = false, serve: Serve = {},
 ): Promise<Envelope> {
   if (!entry.source) noteGetActions(entry.parsed.forms, !notKept);
-  const wantsContent = opts.question !== undefined || opts.section !== undefined || opts.page !== undefined || (tool === "read" && (opts.translate !== undefined || !!opts.save));
   // W-28 (v0.8): the snapshot is written before the receipts are recorded, so each recorded receipt names it.
   const sv = tool === "read" ? serve.save : undefined;
   const saveNow = (rs: Receipt[]) => {
@@ -603,6 +705,10 @@ export async function finishPage(
     renderNote(e, serve.render ?? (entry.rendered ? cachedRender(entry) : undefined), meta);
     if (serve.cache) e.cache = serve.cache;
     if (tool === "read" && entry.shell && !entry.rendered && !opts.render) e.message = e.message ? `${e.message} ${SHELL_NOTE}` : SHELL_NOTE;
+    if (tool === "read" && (e.status === "ok" || e.status === "unchanged") && !entry.shell && !entry.rendered && !opts.render && !e.render) {
+      const note = thinReadNote(entry);
+      if (note) e.message = e.message ? `${e.message} ${note}` : note;
+    }
     if (fromCache) e.untrusted_content = { ...(e.untrusted_content ?? {}), ...cacheUc };
     if (sv) {
       // Reserve every field a successful save will add BEFORE sizing or translation. The real
@@ -660,17 +766,28 @@ export async function finishPage(
         : "First visit. Recorded it, so there is nothing to compare yet.";
     return withCache(env(url, unchanged ? "unchanged" : "ok", { ...common, message, uc: { final_url: entry.final_url } }));
   }
-  // The one-line "unchanged" answer is for the agent that already has this copy. The cache is shared,
-  // so another agent (or an older entry with no agent recorded) gets the content instead.
-  if (unchanged && !wantsContent && entry.fetched_by !== undefined && entry.fetched_by === serve.agent?.slice(0, MAX_AGENT)) {
-    persist();
-    return withCache(env(url, "unchanged", {
-      ...common,
-      message: `Unchanged since ${entry.fetched_at}${serve.cache === "fresh" ? "." : ` (checked ${now}).`} Nothing was re-read. Ask for page 1 (the outline), a section or a question to see it again.${freshNote}`,
-      uc: { final_url: entry.final_url, ...doorsUc },
-    }));
-  }
-  const c = await buildContent(entry, opts);
+  const message = chMsg ?? (unchanged ? (sv ? `Unchanged since ${entry.fetched_at}; fetched again to save it.` : `Unchanged since ${entry.fetched_at}. ${serve.cache === "fresh"
+    ? "Nothing was re-read. Answered from the local cache."
+    : serve.cache === "revalidated" ? "The site confirmed the cached copy."
+    : "Fetched again; identical content."}`) : opts.changes ? diff.note : undefined);
+  // The same envelope builder measures a lone unsliced unit and builds the real
+  // reply, so cache/save notes, changes, flags and receipts use their real sizes.
+  const makeReply = (uc: Uc, rs: Receipt[]) => {
+    const reply = env(url, unchanged ? "unchanged" : "ok", {
+      ...common, ...chFields,
+      message: message === undefined ? (freshNote ? freshNote.trim() : undefined) : message + freshNote,
+      uc: { ...uc, ...doorsUc, ...(ch?.uc ?? {}) },
+      receipts: ch ? [...rs, ...ch.receipts] : rs,
+    });
+    if (entry.parsed.forms && reply.counts) reply.counts.forms = entry.parsed.forms.length + (entry.parsed.forms_omitted ?? 0);
+    return reply;
+  };
+  // Plain reads always return page 1. A client name cannot tell us which agent has seen the copy.
+  const c = await buildContent(entry, opts, (uc, rs) => {
+    const reply = withCache(makeReply(uc, rs));
+    if (priv) reply.private = true;
+    return reply;
+  });
   if (opts.question !== undefined && Array.isArray(c.uc.passages)) meta.matched = c.uc.passages.length;
   if (c.written_by) meta.written_by = c.written_by; // W-39: the levels go to the history, for the owner
   if (c.error) {
@@ -679,24 +796,17 @@ export async function finishPage(
     return savedOn(withCache(env(url, "error", { ...common, message: c.error, uc: { final_url: entry.final_url } })));
   }
   throwIfCancelled();
-  const rs = ch ? [...c.receipts, ...ch.receipts] : c.receipts;
-  const message = chMsg ?? (unchanged ? (sv ? `Unchanged since ${entry.fetched_at}; fetched again to save it.` : `Unchanged since ${entry.fetched_at}. Answered from the local cache.`) : opts.changes ? diff.note : undefined);
-  const reply = env(url, unchanged ? "unchanged" : "ok", {
-    ...common,
-    ...chFields,
-    message: message === undefined ? (freshNote ? freshNote.trim() : undefined) : message + freshNote,
-    uc: { ...c.uc, ...doorsUc, ...(ch?.uc ?? {}) },
-    receipts: rs,
-  });
-  if (entry.parsed.forms && reply.counts) reply.counts.forms = entry.parsed.forms.length + (entry.parsed.forms_omitted ?? 0); // W-04
+  const reply = makeReply(c.uc, c.receipts);
   if (c.written_by && c.label) reply.written_by = c.written_by; // W-39: local.ts makes the labels from it
   if (c.section_visitor) reply.section_visitor = c.section_visitor;
   if (c.heading_visitor !== undefined) reply.heading_visitor = c.heading_visitor;
+  if (c.passage_text_visitor) reply.passage_text_visitor = c.passage_text_visitor;
   const out = withCache(reply);
   // W-26 (v0.7): the owner's translation hook, only when asked and only on a read. The receipts above were
   // built from the original text; the translation never becomes one.
   if (tool === "read" && opts.translate !== undefined) {
     await translateReply(out, opts.translate);
+    if (opts.budget === undefined && c.uc.section !== undefined) fitTranslation(out, BUDGET.hardLimit - SECTION_OUTER_BYTES);
   }
   throwIfCancelled();
   // Use exactly the receipts retained in the final answer, with no placeholder left on a failed save.
@@ -715,8 +825,7 @@ export async function finishPage(
 // how many; only the list is left out of this reply, and the reply says so with a fixed top-level mark. It is left
 // out only when every receipt was written whole: in private mode, when the log could not be written, or when the
 // logged copy of any receipt was cut for length (Codex review, 2026-11-14), the log does not hold them, so the
-// reply carries them as usual. A reply with no content (the one-line "unchanged" answer) has none to leave out,
-// and a file reply (filereply.ts) carries its receipts as before.
+// reply carries them as usual. A file reply (filereply.ts) carries its receipts as before.
 export function leaveReceiptsInLog(e: Envelope): void {
   const uc = e.untrusted_content as Record<string, unknown> | null;
   if (!uc || !Array.isArray(uc.receipts)) return;
@@ -778,13 +887,14 @@ export async function doorsOnly(rawUrl: string, meta: CallMeta = {}): Promise<En
     const early = earlyOutcome(url, res);
     if (early && (early.status === "wall" || early.status === "payment_required")) return early;
     // Declared HTML is parsed as HTML here whatever its name says, so its wall markers are always seen (Codex round 65).
-    if (res.status === 200 && (res.read === "html" || looksHtml(res.headers.get("content-type"), res.body))) {
+    if (isPageStatus(res.status) && (res.read === "html" || looksHtml(res.headers.get("content-type"), res.body))) {
       const r = await runUntrusted<{ parsed: ParsedPage; wall: WallInfo | null }>({ op: "parse", kind: "html", body: res.body, url: res.url }, res.body.length);
       page = r.parsed;
       if (r.wall) return wallEnv(url, r.wall, res.url, { final_url: res.url });
     }
   } catch (e) {
     // An unreachable page is fine (origin doors still count). Policy outcomes are not.
+    if (e instanceof SpacingError) throw e;
     // Every Tiresias error but a plain fetch failure is a policy outcome or a real failure (a flag stops
     // the call, a bad setting fails it); a fetch failure stops it only when the caller cancelled.
     if (e instanceof TiresiasError && (e.kind !== "fetch" || (e as FetchError).code === "cancelled")) throw e;

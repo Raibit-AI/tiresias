@@ -37,7 +37,7 @@ import { PATH_RE, pathAllowed } from "./forms.js";
 import { readItem, writeItem } from "./itemfiles.js";
 import * as history from "./history.js";
 import { SLIP_KEY_FILE, ensureSlipKey, readSlipKey, replaceSlipKey, type SlipKeys } from "./keys.js";
-import { NOFOLLOW, NONBLOCK, cliSafeId, isPrivate, ownFile, profileName, randomTmp, rmRegular, subDir } from "./store.js";
+import { syncDirectory, openAppend, NOFOLLOW, NONBLOCK, cliSafeId, isPrivate, ownFile, profileName, randomTmp, rmRegular, subDir } from "./store.js";
 
 export { SlipError };
 
@@ -323,10 +323,11 @@ const revokedIds = (d: string): Set<string> => new Set(readRevoked(d).map((r) =>
 // Append only, never rewritten, so no lock is needed: each record is one O_APPEND write, newline first.
 function appendRevoked(d: string, id: string, until: string): void {
   const file = path.join(d, REVOKED_LIST);
-  appendRevokedLocked(file, id, until);
+  appendRevokedLocked(file, [{ id, until }]);
 }
-function appendRevokedLocked(file: string, id: string, until: string): void {
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | NOFOLLOW | NONBLOCK, 0o600);
+function appendRevokedLocked(file: string, rows: readonly { id: string; until: string }[]): void {
+  if (!rows.length) return;
+  const { fd, created } = openAppend(file);
   try {
     ownFile(fd, file);
     // Codex round 70 (HIGH): a newline FIRST, so a line torn by an earlier crash can never swallow this
@@ -334,12 +335,16 @@ function appendRevokedLocked(file: string, id: string, until: string): void {
     // ONE write (Codex round 72): a record split over two writes could be interleaved with another
     // process's record. A short write fails the revoke, before the slip is retired, so a success always
     // means a whole line (the newline first keeps the next record whole even after a torn one).
-    const buf = Buffer.from("\n" + JSON.stringify({ v: 1, id, until, time: new Date().toISOString() }) + "\n");
-    if (fs.writeSync(fd, buf, 0, buf.length) !== buf.length) throw new SlipError("The revocation could not be written whole, so the slip was not revoked. Try again.");
+    for (const { id, until } of rows) {
+      const buf = Buffer.from("\n" + JSON.stringify({ v: 1, id, until, time: new Date().toISOString() }) + "\n");
+      if (fs.writeSync(fd, buf, 0, buf.length) !== buf.length) throw new SlipError("The revocation could not be written whole, so the slip was not revoked. Try again.");
+    }
+    // Bulk retirement shares a sync, while keeping each row in one O_APPEND write.
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+  if (created) syncDirectory(path.dirname(file));
 }
 
 // When a slip file says it expires (signature not checked: a damaged slip is kept on the list for the
@@ -467,6 +472,19 @@ function retire(d: string, id: string): boolean {
   // On the revocation list FIRST (v0.5.1): a copy of the slip put back later is never used. Retired
   // expired and used-up slips go on it too, since their use files are deleted with them.
   if (fs.existsSync(path.join(d, id + ".json"))) appendRevoked(d, id, expiryOf(d, id));
+  return retireRecorded(d, id);
+}
+
+// All these ids go on the durable revocation list before ANY use files are deleted. Syncing
+// only after retiring them would let a crash restore a usable slip without its spent uses.
+function retireMany(d: string, ids: string[]): number {
+  appendRevokedLocked(path.join(d, REVOKED_LIST), ids.map(id => ({ id, until: expiryOf(d, id) })));
+  let n = 0;
+  for (const id of ids) if (retireRecorded(d, id)) n++;
+  return n;
+}
+
+function retireRecorded(d: string, id: string): boolean {
   let had = true;
   try {
     fs.renameSync(path.join(d, id + ".json"), path.join(d, ".revoked-" + id));
@@ -491,8 +509,7 @@ export function revokeAll(priv = false): number {
   if (priv || isPrivate()) throw new SlipError(PRIVATE_TEXT);
   const d = subDir("slips", false);
   if (!d) return 0;
-  let n = 0;
-  for (const id of slipIds(d)) if (retire(d, id)) n++; // slip by slip, rename first, like one revoke
+  const n = retireMany(d, slipIds(d));
   for (const f of fs.readdirSync(d)) if (REVOKED.test(f)) rmRegular(path.join(d, f));
   for (const f of fs.readdirSync(d)) removeLooseUse(d, f);
   return n;
@@ -596,7 +613,7 @@ export function planCleanup(now = Date.now()): SlipCleanup {
 export function applyCleanup(plan: SlipCleanup, now = Date.now()): void {
   const d = subDir("slips", false);
   if (!d) return;
-  for (const r of plan.retire) retire(d, r.id);
+  retireMany(d, plan.retire.map(r => r.id));
   for (const f of plan.files) {
     if (path.dirname(f.file) !== d) continue;
     if (USE_FILE.test(path.basename(f.file))) removeLooseUse(d, path.basename(f.file)); // checked again now
@@ -701,9 +718,11 @@ export function claimSlip(
       try {
         const u = { id: cand.id, use: n, time: new Date(at()).toISOString(), label };
         fs.writeSync(fd, JSON.stringify({ v: 1, ...u, sig: edSign(null, useBytes(u, profile), m.keys.priv).toString("base64url") }));
+        fs.fsyncSync(fd);
       } finally {
         fs.closeSync(fd);
       }
+      syncDirectory(m.d);
       // Decide on the slip as it is now, with this use held.
       const now = readOne(m.d, cand.id, m.keys, profile);
       if (!now || now === "damaged" || Date.parse(now.expires_at) <= at()) {

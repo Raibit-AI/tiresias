@@ -19,15 +19,15 @@ test("5.2: private calls and previews reserve shared spacing across processes", 
   }
 });
 
-test("5.2: shared private spacing keeps the local slot when its reservation cannot be stored", async () => {
+test("5.2: shared private spacing refuses when its reservation cannot be stored", async () => {
   const fs = (await import("node:fs")).default;
-  const { reserve } = await import("../hosts.js");
+  const { reserve, SpacingError } = await import("../hosts.js");
   const { callContext } = await import("../context.js");
   const write = fs.writeSync;
   freshHome();
   fs.writeSync = (() => { throw new Error("disk unavailable"); }) as typeof fs.writeSync;
   try {
     const earliest = Date.now() + 1000;
-    assert.equal(callContext.run({ private: true }, () => reserve("https://spacing.example", 1000, earliest)), earliest);
+    assert.throws(() => callContext.run({ private: true }, () => reserve("https://spacing.example", 1000, earliest)), SpacingError);
   } finally { fs.writeSync = write; }
 });
