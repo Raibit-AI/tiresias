@@ -265,15 +265,18 @@ function writeGuardFile(name: string, data: Buffer): void {
     for (let off = 0; off < data.length; ) off += fs.writeSync(fd, data, off, data.length - off);
     fs.fsyncSync(fd);
   } catch (e) {
-    fs.closeSync(fd);
-    fs.rmSync(tmp, { force: true });
+    try { fs.closeSync(fd); } catch { /* preserve the write failure */ }
+    try { fs.rmSync(tmp, { force: true }); } catch { /* writeLibrary also cleans failed staging */ }
     throw e;
   }
-  fs.closeSync(fd);
+  try { fs.closeSync(fd); } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* preserve the close failure */ }
+    throw e;
+  }
   try {
     fs.renameSync(tmp, file);
   } catch (e) {
-    fs.rmSync(tmp, { force: true });
+    try { fs.rmSync(tmp, { force: true }); } catch { /* writeLibrary also cleans failed staging */ }
     throw e;
   }
 }
@@ -473,22 +476,31 @@ export function loadLibrary(): Library | null {
     s.close();
   }
 }
-// v1.2.1 (N.8): first loads share the check's deadline. Disk reads, hashing, copies and finite-number scans
+// v1.2.1 (N.8): first loads share their waiters' latest deadline. Disk reads, hashing, copies and finite-number scans
 // work in bounded slices, yielding between them; an unfinished snapshot never enters the cache.
 const LOAD_SLICE = 262_144;
-interface LoadingTime extends ScoringTime { reading?: Promise<void> }
+interface LoadingTime extends ScoringTime { reading?: Promise<void>; reschedule?: () => void }
 async function loadSlice(fd: number, buffer: Buffer, position: number, time: LoadingTime): Promise<number> {
   checkScoring(time);
   await yieldScoring();
   checkScoring(time);
   return new Promise<number>((resolve, reject) => {
-    const stop = () => finish(new Error("Meaning check did not finish."));
-    const timer = setTimeout(stop, Math.max(0, time.deadline - Date.now()));
-    const finish = (err: Error | null, n = 0) => {
+    const stop = () => finish(new ScoringStopped());
+    let timer: NodeJS.Timeout, finished = false;
+    const arm = () => {
       clearTimeout(timer);
+      timer = setTimeout(stop, Math.max(0, time.deadline - Date.now()));
+    };
+    const finish = (err: Error | null, n = 0) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (time.reschedule === arm) time.reschedule = undefined;
       time.signal?.removeEventListener("abort", stop);
       if (err) reject(err); else resolve(n);
     };
+    time.reschedule = arm;
+    arm();
     time.signal?.addEventListener("abort", stop, { once: true });
     let done!: () => void;
     time.reading = new Promise<void>(resolve => { done = resolve; });
@@ -586,12 +598,69 @@ async function loadRows<T>(fd: number, time: LoadingTime): Promise<T[]> {
   parse(tail);
   return rows;
 }
+type LoadResult = { lib: Library } | { error: unknown } | null;
+type SharedLoad = { pending: Promise<LoadResult>; time: LoadingTime; controller: AbortController; waiters: Set<LoadingTime> };
+const loading = new Map<string, SharedLoad>();
+function waitForLoad(shared: SharedLoad, time: LoadingTime): Promise<LoadResult> {
+  checkScoring(time);
+  const update = () => {
+    if (!shared.waiters.size) shared.controller.abort();
+    else {
+      shared.time.deadline = 0;
+      for (const waiter of shared.waiters) shared.time.deadline = Math.max(shared.time.deadline, waiter.deadline);
+      shared.time.reschedule?.();
+    }
+  };
+  shared.waiters.add(time);
+  update();
+  return new Promise((resolve, reject) => {
+    const stop = () => { cleanup(); reject(new ScoringStopped()); };
+    const timer = setTimeout(stop, Math.max(0, time.deadline - Date.now()));
+    const cleanup = () => {
+      clearTimeout(timer);
+      time.signal?.removeEventListener("abort", stop);
+      if (shared.waiters.delete(time)) update();
+    };
+    time.signal?.addEventListener("abort", stop, { once: true });
+    void shared.pending.then(result => { cleanup(); resolve(result); });
+  });
+}
 async function loadLibraryTimed(time: LoadingTime): Promise<Library | null> {
-  const s = await timedSnapshot(time);
-  if (!s) return null;
-  try {
+  for (;;) {
+    const s = await timedSnapshot(time);
+    if (!s) return null;
+    let handedOff = false;
+    let shared: SharedLoad;
+    try {
+      checkScoring(time);
+      if (cached && cached.key === s.key && cached.stamp === s.stamp) return cached.lib;
+      const key = JSON.stringify([s.key, s.stamp]);
+      const existing = loading.get(key);
+      if (existing) shared = existing;
+      else {
+        const controller = new AbortController();
+        const loadTime: LoadingTime = { deadline: time.deadline, yieldAt: time.yieldAt, signal: controller.signal };
+        handedOff = true;
+        const pending = loadSnapshot(s, loadTime).then<LoadResult, LoadResult>(lib => ({ lib }), async error => {
+          // A cancelled OS read still owns its buffer and descriptors until its callback returns.
+          if (loadTime.reading) await loadTime.reading;
+          return error instanceof ScoringStopped ? null : { error };
+        }).finally(() => { loading.delete(key); });
+        shared = { pending, time: loadTime, controller, waiters: new Set() };
+        loading.set(key, shared);
+      }
+    } finally {
+      if (!handedOff) s.close();
+    }
+    const result = await waitForLoad(shared, time);
     checkScoring(time);
-    if (cached && cached.key === s.key && cached.stamp === s.stamp) return cached.lib;
+    if (result && "lib" in result) return result.lib;
+    if (result) throw result.error;
+    // A new caller may have joined a stopped load while its last OS read was draining.
+  }
+}
+async function loadSnapshot(s: LibrarySnapshot, time: LoadingTime): Promise<Library> {
+  try {
     const { meta, fds } = s;
     const attacks = await loadMatrix(fds.attacks, meta.attacks.count, meta.dim, meta.attacks.sha256, time);
     const ordinary = await loadMatrix(fds.ordinary, meta.ordinary.count, meta.dim, meta.ordinary.sha256, time);
@@ -1024,15 +1093,17 @@ export async function setup(o: SetupOptions, priv = sessionPrivate()): Promise<S
     const ord = toBuffer(ov, dim);
     const now = new Date().toISOString();
     const meta = build(cfg, dim, rate, rows, toMatrix(attacks), toMatrix(ord), ordinary.map((p) => p.page), { built_at: now, source, pages, tried, failed });
+    let durable = true;
     withGuardLock(() => {
       unchangedGuard(initial.state);
       // v1.2: confirmedWrite holds the config lock before any library file is replaced.
       confirmedWrite({ name: "guard" }, (x) => void (x.guard = cfg), () => {
         unchangedGuard(initial.state);
-        writeLibrary(meta, attacks, rows, ord, ordinary.map((p) => ({ p: p.page, h: textHash(p.text) })), imported);
+        durable = writeLibrary(meta, attacks, rows, ord, ordinary.map((p) => ({ p: p.page, h: textHash(p.text) })), imported);
       }, { confirm: o.confirm, again });
       forgetLibrary();
     });
+    if (!durable) throw publicationUncertain("The meaning check setup");
     const lib = showLibrary(meta);
     const fewerPages = tried !== undefined && failed !== undefined && failed > tried / 4
       ? ` The alarm lines were built from ${pages} of ${tried} pages (fewer than usual); run tiresias guard setup again later.` : "";
@@ -1096,27 +1167,46 @@ function rowBudget(name: string, rows: unknown[]): void {
   fileBudget(name, bytes, MAX_ROWS_BYTES);
 }
 // Every new generation is complete and fsynced before meta.json's one rename makes it current.
-function writeLibrary(meta: Meta, attacks: Buffer, rows: AttackRow[], ordinary: Buffer, ordRows: OrdinaryRow[], imported: ImportedRow[]): void {
+function writeLibrary(meta: Meta, attacks: Buffer, rows: AttackRow[], ordinary: Buffer, ordRows: OrdinaryRow[], imported: ImportedRow[]): boolean {
   meta.layout = "generation";
   const names = libraryFiles(meta);
   const files: [string, Buffer, number][] = [
-    [names.attacks, attacks, MAX_VECTORS_BYTES], [names.attackRows, jsonl(rows), MAX_ROWS_BYTES],
+    // Leave an import candidate even if the first setup is interrupted before publication.
     [names.imported, jsonl(imported), MAX_ROWS_BYTES],
+    [names.attacks, attacks, MAX_VECTORS_BYTES], [names.attackRows, jsonl(rows), MAX_ROWS_BYTES],
     [names.ordinary, ordinary, MAX_VECTORS_BYTES], [names.ordinaryRows, jsonl(ordRows), MAX_ROWS_BYTES],
     [F.meta, Buffer.from(JSON.stringify(meta, null, 1) + "\n"), MAX_META],
   ];
   for (const [name, data, max] of files) fileBudget(name, data.length, max);
   validateLibrary(parseMeta(files.at(-1)![1]), attacks, ordinary,
-    parseRows<AttackRow>(F.attackRows, files[1][1]), parseRows<OrdinaryRow>(F.ordinaryRows, files[4][1]),
-    parseRows<ImportedRow>(F.imported, files[2][1]));
+    parseRows<AttackRow>(F.attackRows, files[2][1]), parseRows<OrdinaryRow>(F.ordinaryRows, files[4][1]),
+    parseRows<ImportedRow>(F.imported, files[0][1]));
   advanceGuard();
-  for (const [name, data] of files.slice(0, -1)) writeGuardFile(name, data);
-  // Persist the new names before persisting the pointer to them.
-  syncGuardDir();
-  writeGuardFile(F.meta, files.at(-1)![1]);
-  syncGuardDir();
+  try {
+    for (const [name, data] of files.slice(0, -1)) writeGuardFile(name, data);
+    // Persist the new names before persisting the pointer to them.
+    syncGuardDir();
+    writeGuardFile(F.meta, files.at(-1)![1]);
+  } catch (e) {
+    // A rename can throw after taking effect. Never delete what the selector now names.
+    let selected: StorageMeta | null;
+    try { selected = currentStorage(); } catch { throw e; }
+    if (selected?.layout === "generation" && selected.generation === meta.generation) return false;
+    try {
+      const dir = subDir(GUARD_DIR, false);
+      if (dir) for (const name of fs.readdirSync(dir)) {
+        if (!name.startsWith(`g-${meta.generation}-`)) continue;
+        try { fs.rmSync(path.join(dir, name), { force: true }); } catch { /* failed staging is best effort */ }
+      }
+    } catch { /* preserve the original write failure */ }
+    throw e;
+  }
+  // Publication has happened. Let setup save its setting before reporting uncertain durability.
+  try { syncGuardDir(); } catch { return false; }
   cleanGenerations(meta);
+  return true;
 }
+const publicationUncertain = (what: string) => new ConfigError(`${what} took effect, but the disk could not confirm it was saved. Do not repeat the command. Check the disk before making further changes.`);
 function syncGuardDir(): void {
   const fd = fs.openSync(subDir(GUARD_DIR, false)!, fs.constants.O_RDONLY);
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -1148,7 +1238,15 @@ function setupImported(): ImportedRow[] {
   const names = dir ? fs.readdirSync(dir) : [];
   const candidates = names.filter(name => name === F.imported || /^g-[0-9a-f]{16}-imported\.jsonl$/.test(name));
   if (candidates.length === 1) return readImported(candidates[0], true);
-  if (!names.length) return [];
+  if (!damaged && candidates.length > 1) {
+    // Unpublished first-setup attempts can leave several copies of the same imported texts.
+    const rows = readImported(candidates[0], true);
+    const content = JSON.stringify(rows);
+    if (candidates.slice(1).every(name => JSON.stringify(readImported(name, true)) === content)) return rows;
+  }
+  const staging = /^(?:meta\.json|(?:g-[0-9a-f]{16}-)?(?:attacks\.f32|ordinary\.f32|attacks\.jsonl|ordinary\.jsonl|imported\.jsonl))\.[0-9a-f]{16}\.tmp$/;
+  // A kill before the first rename leaves no imported texts to recover.
+  if (!names.length || (!damaged && names.every(name => staging.test(name) && fs.lstatSync(path.join(dir!, name)).isFile()))) return [];
   const state = damaged ? "damaged" : "missing";
   const why = candidates.length > 1 ? "the imported texts cannot be told apart" : "the imported texts cannot be recovered because no imported file was found";
   throw new ConfigError(`guard/meta.json is ${state} and ${why}. Nothing was changed.`);
@@ -1281,8 +1379,9 @@ export async function importFile(file: string, name: string | undefined, priv = 
     }, lib.meta.lines);
     withGuardLock(() => {
       unchangedGuard(initial.state);
-      writeLibrary(meta, attacks, allRows, Buffer.from(lib.ordinary.buffer, lib.ordinary.byteOffset, lib.ordinary.byteLength), ordRows, imported);
+      const durable = writeLibrary(meta, attacks, allRows, Buffer.from(lib.ordinary.buffer, lib.ordinary.byteOffset, lib.ordinary.byteLength), ordRows, imported);
       forgetLibrary();
+      if (!durable) throw publicationUncertain(`The import into collection "${collection}"`);
     });
   }
   const s = Object.values(skipped).reduce((a, b) => a + b, 0);
@@ -1535,9 +1634,12 @@ interface ScoringTime {
   yieldAt: number;
   signal?: AbortSignal;
 }
+class ScoringStopped extends Error {
+  constructor() { super("Meaning check did not finish."); }
+}
 function checkScoring(time: ScoringTime): number {
   const now = Date.now();
-  if (time.signal?.aborted || now >= time.deadline) throw new Error("Meaning check did not finish.");
+  if (time.signal?.aborted || now >= time.deadline) throw new ScoringStopped();
   return now;
 }
 async function timedMax(v: Float32Array, matrix: Float32Array, dim: number, time: ScoringTime, start = 0, count = matrix.length / dim): Promise<number> {

@@ -251,18 +251,32 @@ export function remove(name: string, o: { yes?: boolean; deleteKey?: boolean; pr
   if (plan(dir).hasKey && !o.deleteKey) throw new ProfileError(`${keyRefused()} Nothing was removed.${leftoverNote(left)}`); // friendly early refusal only
   const gone = path.join(profilesRoot(), `.removing-${randomBytes(8).toString("hex")}`);
   fs.renameSync(dir, gone); // atomic: from here the profile does not exist for anyone
-  syncDirectory(profilesRoot()); // persist retirement before deleting any key or slip-use claim
   // Put a refused profile back under its name, unless that name was taken meanwhile.
   const restore = (why: string): never => {
-    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
-      fs.renameSync(gone, dir);
-      syncDirectory(profilesRoot());
-      throw new ProfileError(`${why} Nothing was removed.`);
+    let restored = false, taken = false;
+    try {
+      taken = !!fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!taken) { fs.renameSync(gone, dir); restored = true; }
+    } catch {
+      // Keep the whole hidden folder and explain how to recover it below.
     }
+    if (restored) {
+      let syncNote = "";
+      try { syncDirectory(profilesRoot()); } catch {
+        syncNote = " The restoration sync failed too; the original name is back, but the disk could not confirm it was saved.";
+      }
+      throw new ProfileError(`${why} Nothing was removed.${syncNote}`);
+    }
+    const reason = taken ? `The name "${name}" was taken by a new folder while this ran` : "The original name could not be restored";
     throw new ProfileError(
-      `${why} Nothing was removed. The name "${name}" was taken by a new folder while this ran, so the profile was left, whole, in ${gone}. To get it back under another name, rename that folder to profiles/<new-name> (for example: mv "${gone}" "${path.join(profilesRoot(), name + "-restored")}"). "tiresias profile remove" never deletes a folder there that holds a signing key.`,
+      `${why} Nothing was removed. ${reason}, so the profile was left, whole, in ${gone}. To get it back under another name, rename that folder to profiles/<new-name> (for example: mv "${gone}" "${path.join(profilesRoot(), name + "-restored")}"). "tiresias profile remove" never deletes a folder there that holds a signing key.`,
     );
   };
+  try {
+    syncDirectory(profilesRoot()); // persist retirement before deleting any key or slip-use claim
+  } catch {
+    return restore("The profile retirement sync failed; the disk could not confirm the retirement was saved.");
+  }
   let second: Plan;
   try {
     second = plan(gone); // the renamed folder: nobody else reaches it by name

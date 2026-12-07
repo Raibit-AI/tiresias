@@ -75,17 +75,25 @@ test("local: a robots pass and a private unshared call cannot waive a failed ext
 });
 
 test("local: both later publishers merge the maximum failed deadline and completion", t => {
-  const { origin, file } = setup(); warnings(t); const time = clock(t);
-  const fault = failPublication(t, file);
-  noteCompletion(origin, time.now, time.now + 900);
-  noteCompletion(origin, time.now - 10, time.now + 300);
-  fault.restore();
-  assert.equal(extendNext(origin, time.now + 100), true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, last: time.now, next: time.now + 900 });
-  // A later successful publication is not enough to clear the failure record.
-  assert.equal(reserve(origin, 1200, 0, true), time.now + 1200);
-  assert.equal(noteCompletion(origin, time.now - 20, time.now + 200).published, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, last: time.now, next: time.now + 900 });
+  warnings(t); const time = clock(t);
+  for (const publisher of ["extendNext", "noteCompletion"] as const) {
+    const { origin, file } = setup();
+    const fault = failPublication(t, file);
+    assert.equal(noteCompletion(origin, time.now, time.now + 900).published, false);
+    assert.equal(noteCompletion(origin, time.now - 10, time.now + 300).published, false);
+    fault.restore();
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, last: 0, next: 0 });
+    // Each publisher must be the first successful write for its own failed record.
+    if (publisher === "extendNext") assert.equal(extendNext(origin, time.now + 100), true);
+    else assert.equal(noteCompletion(origin, time.now - 20, time.now + 200).published, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, last: time.now, next: time.now + 900 }, publisher);
+    // A later successful publication is not enough to clear the failure record.
+    assert.equal(reserve(origin, 1200, 0, true), time.now + 1200);
+    if (publisher === "extendNext") {
+      assert.equal(noteCompletion(origin, time.now - 20, time.now + 200).published, true);
+      assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { v: 1, last: time.now, next: time.now + 900 });
+    }
+  }
 });
 
 test("local: expiry needs a successful shared reservation before the record is dropped", t => {

@@ -31,7 +31,7 @@ import { fitTranslation, translateReply } from "./translate.js";
 import { saveSnapshot, savePolicy, savedText, type SaveInput, type SavedReason, type SavedTop } from "./saved.js";
 export { stampLanguage } from "./lang.js";
 
-import { BUDGET, SECTION_OUTER_BYTES, CallMeta, DIFF_OMITTED, LABEL_BYTES, DiffState, MAX_AGENT, NO_BASELINE, NO_STORE_DIFF, OLD_READER, OTHER_SOURCE, Opts, Serve, Tool, Uc, env, fitEnvelope, wallEnv } from "./envelope.js";
+import { BUDGET, SECTION_OUTER_BYTES, CallMeta, DIFF_OMITTED, LABEL_BYTES, DiffState, MAX_AGENT, NO_BASELINE, NO_STORE_DIFF, OLD_READER, OTHER_SOURCE, Opts, Serve, Tool, Uc, env, envRaw, fitEnvelope, wallEnv } from "./envelope.js";
 import { fileOptions, fileWarning } from "./filereply.js";
 import { CacheEntry, type RenderInspection } from "./pagecache.js";
 
@@ -172,6 +172,13 @@ export function paginate<T>(items: T[], size: (t: T) => number, page: number, bu
 
 export const len = jsonBytes; // every page budget counts UTF-8 bytes of the JSON sent
 
+function omitMarkedFlagDetails(e: Envelope): Envelope {
+  const uc = e.untrusted_content;
+  if (uc?.section && Array.isArray(uc.dropped_for_size) && uc.dropped_for_size.includes("flag_details")) delete uc.flag_details;
+  return e;
+}
+export const sectionEnv = (...args: Parameters<typeof envRaw>): Envelope => fitEnvelope(omitMarkedFlagDetails(envRaw(...args)));
+
 // Default section replies can outgrow a page through link markers alone. Keep exact
 // shown substrings, preferring whitespace. Numeric link markers are indivisible,
 // and the fallback advances by whole Unicode code points, including without spaces.
@@ -289,28 +296,41 @@ export async function buildContent(entry: CacheEntry, opts: Opts, sectionReply?:
       return headPage;
     });
     const settingsNotice = !local ? notice(Date.now(), false) : undefined;
+    let dropFlagDetails = false;
+    const sectionBase = (uc: Uc): Uc => dropFlagDetails ? { ...uc, dropped_for_size: ["flag_details"] } : uc;
     const sectionBytes = (text: string, receipt: boolean, b: typeof units[number], at: number, pages: number) => {
-      const uc = { ...(at === 1 ? base : { final_url: entry.final_url }), section: { n: s.n, heading: s.heading, text, page: at, pages } };
+      const uc = sectionBase({ ...(at === 1 ? base : { final_url: entry.final_url }), section: { n: s.n, heading: s.heading, text, page: at, pages } });
       const rs = [...(at === 1 ? titleReceipt : []), ...(s.generated ? [] : [rc(s.heading, s.n)]), ...(receipt ? [rc(b.source.text, s.n)] : [])];
-      const e = sectionReply ? sectionReply(uc, rs) : env(entry.url ?? entry.final_url, "ok", {
+      const e = sectionReply ? sectionReply(uc, rs) : envRaw(entry.url ?? entry.final_url, "ok", {
         door: entry.door, door_detail: entry.door_detail, fetched_at: fetchedAt,
         flags: p.flags, flags_dropped: p.flags_dropped, uc, receipts: rs,
       });
-      if (!sectionReply) stampLanguage(e, p.language);
+      if (!sectionReply) {
+        fitEnvelope(omitMarkedFlagDetails(e));
+        stampLanguage(e, p.language);
+      }
       return len(stampProfile(settingsNotice ? { ...e, settings_notice: settingsNotice } : e));
     };
     // Upper bound on the number of pieces, used only to reserve page-number
     // digits after a unit has already failed the exact unsliced size check.
     const maxPages = units.reduce((n, b) => n + b.text.length, units.length);
+    const sectionLimit = BUDGET.hardLimit - SECTION_OUTER_BYTES;
+    // Reserve at least 1 KiB for shown text before optional diagnostics. This
+    // avoids pages of single characters repeating the same large findings.
+    const minTextRoom = 1_024;
+    if (!local && p.flags.length && units.some((b, i) => sectionBytes("", true, b, headPages[i], maxPages) > sectionLimit - minTextRoom ||
+      sectionBytes("", false, b, maxPages, maxPages) > sectionLimit - minTextRoom)) dropFlagDetails = true;
     const pagedUnits = units.flatMap((b, i) => {
       const receiptBytes = local ? 0 : len(rc(b.source.text, s.n));
       if (local || sectionBytes(b.text, true, b, headPages[i], headPage) <= BUDGET.hardLimit - SECTION_OUTER_BYTES) return [{ ...b, receipt: true, ownPage: false }];
       // packResult (mcp.ts) rejects serialized JSON above 100,000 UTF-8 bytes.
       // Reserve outer additions, then subtract the real empty-text envelope, including every receipt and
       // metadata field; +2 restores the JSON string quotes sectionPieces counts.
-      const firstRoom = BUDGET.hardLimit - SECTION_OUTER_BYTES - sectionBytes("", true, b, headPages[i], maxPages) + 2;
-      const laterRoom = BUDGET.hardLimit - SECTION_OUTER_BYTES - sectionBytes("", false, b, maxPages, maxPages) + 2;
-      return sectionPieces(b.text, Math.min(textBudget - receiptBytes - 4, firstRoom), Math.min(textBudget - 4, laterRoom))
+      const firstRoom = sectionLimit - sectionBytes("", true, b, headPages[i], maxPages) + 2;
+      const laterRoom = sectionLimit - sectionBytes("", false, b, maxPages, maxPages) + 2;
+      // Two bytes are the JSON quotes: preserve the oversized-first-receipt
+      // exception, which carries one whole code point before useful later slices.
+      return sectionPieces(b.text, Math.max(2, Math.min(textBudget - receiptBytes - 4, firstRoom)), Math.max(2, Math.min(textBudget - 4, laterRoom)))
         .map((text, i) => ({ text, source: b.source, receipt: i === 0, ownPage: true }));
     });
     const pg = paginate(pagedUnits, (b) => local && opts.localTextBytes ? opts.localTextBytes(b.text) + 4
@@ -327,7 +347,7 @@ export async function buildContent(entry: CacheEntry, opts: Opts, sectionReply?:
       });
     }
     return {
-      uc: { ...(page === 1 ? base : { final_url: entry.final_url }), section: { n: s.n, heading: s.heading, text: texts.join("\n\n"), page, pages: pg.pages } },
+      uc: sectionBase({ ...(page === 1 ? base : { final_url: entry.final_url }), section: { n: s.n, heading: s.heading, text: texts.join("\n\n"), page, pages: pg.pages } }),
       receipts: rs,
       ...(visitorPage ? { section_visitor: spans, heading_visitor: s.visitor ?? 0 } : {}),
       // A page of a section is one part: the visitor's when any paragraph on it is (it errs toward the visitor).
@@ -773,7 +793,7 @@ export async function finishPage(
   // The same envelope builder measures a lone unsliced unit and builds the real
   // reply, so cache/save notes, changes, flags and receipts use their real sizes.
   const makeReply = (uc: Uc, rs: Receipt[]) => {
-    const reply = env(url, unchanged ? "unchanged" : "ok", {
+    const reply = sectionEnv(url, unchanged ? "unchanged" : "ok", {
       ...common, ...chFields,
       message: message === undefined ? (freshNote ? freshNote.trim() : undefined) : message + freshNote,
       uc: { ...uc, ...doorsUc, ...(ch?.uc ?? {}) },

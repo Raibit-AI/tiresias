@@ -410,9 +410,14 @@ export function noteCreatedDirectory(dir: string): void {
 function mkdirTree(dir: string): void {
   const first = fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (first) {
+    const target = path.resolve(dir);
+    let stop = path.resolve(first);
+    // A .. component can leave the first created folder off the resolved path.
+    // Include their common ancestor conservatively, rather than walking past it.
+    while (stop !== target && !target.startsWith(stop + path.sep) && stop !== path.dirname(stop)) stop = path.dirname(stop);
     for (let current = path.resolve(dir); ; current = path.dirname(current)) {
       noteCreatedDirectory(current);
-      if (current === path.resolve(first)) break;
+      if (current === stop || current === path.dirname(current)) break;
     }
   }
 }

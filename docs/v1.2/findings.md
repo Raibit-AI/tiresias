@@ -450,3 +450,30 @@ Branch `v1.2.1-sweep`, from the v1.2.0 release. Fixes written by Codex, reviewed
 | P.1 | Choice | `tiresias read` prints its answer, then waits for the door checks it started in the background (10 to 12 seconds on example.com, 217 seconds on a site that asks for 30 seconds between requests). The checks keep every manners rule and save their results. Three ways were looked at: say on screen why it is waiting (small, but no faster), hand the checks to a separate worker process (medium), or write them to disk for a worker to finish later (large). None is both small and faster, so nothing was built. The owner chooses. |
 | P.2 | HIGH | Original finding: spacing on a store that fails during a request. When the disk fills before a learned Crawl-delay is saved, another running copy can come back after 1 second instead of 30. A page cannot cause this; the owner's disk has to fail. **Status: redesigned on branch v1.2.1-sweep (2026-11-23): accepted limitation, MEDIUM.** A running copy keeps waits it cannot save and refuses a shared request if it cannot save its turn. Other copies and later runs may miss those waits, even after storage recovers; waits that were not saved are lost when the copy exits. See the [build record](../reviews/2026-11-23-p2-redesign-build-record.md). |
 | P.3 | MEDIUM | **Status: fixed on branch v1.2.1-sweep, 2026-11-24, by recording each calendar's own answer.** N.5 came back twice because proof layout cannot say which calendar answered. Option A records each URI and message only after that address's own HTTP 200 reply contains a Bitcoin attestation and the merged proof and batch pass validation. Records are bounded, checked and saved as a union under the batch lock, even when proof bytes stay the same. Missing records mean eligible old batches are asked again; the existing 14 day cutoff stays. The Bitcoin claim remains unchecked. Both readers chose A: [Codex's blind design review](../reviews/2026-11-24-p3-choice-codex-blind.md) and [Banks's design review](../reviews/2026-11-24-p3-choice-banks.md). |
+
+## From the outside review of 1.2.1
+
+CodeRabbit reviewed the 1.2.1 release pull request on 2026-12-07 and raised 34 findings. Codex checked each against the code: 33 real and one partly real. Twenty one were answered before the release (see the changelog). The thirteen below wait for the next release, with the limits that remain in the recovery code. None can be caused by a page.
+
+| No. | Level | Where | What |
+|---|---|---|---|
+| 11 | LOW | spacing lock | If the computer's clock steps backward while a copy has been paused for over a minute in the middle of creating a spacing lock, that copy can skip its ownership check, and two copies can hold the lock. Older than 1.2.1. |
+| 14 | LOW | request lease | The same clock case for a request lease, after a pause of over five minutes. Two requests can then hold one site at once. Older than 1.2.1. |
+| 26 | MEDIUM | meaning check | If setup switches to another endpoint with the same model name, prefix and vector size while a read is loading, that read can pair the old endpoint with the new library, and marks can be wrong. Older than 1.2.1. |
+| 29 | LOW | signing directory export | A temporary file left by a killed `keys sign-directory --out` can make a later export to the same place fail when the process number repeats. |
+| 30 | LOW | store folders | When a new store is reached through a link, an export using the resolved path can miss saving the store's name in its parent folder. Loss needs a power failure at that moment. |
+| 12, 13, 19 | LOW | tests | One lock test can fail if the parent process is paused before it starts its timer. A helper process that cannot start can hang teardown, or lose the launch error and leave test state unrestored. |
+| 22, 25 | LOW | tests | Two meaning check tests use time limits short enough to fail on a slow machine. |
+| 23, 27, 34 | LOW | tests | Three tests prove less than their names say: the old library snapshot, the lab's opening and closing times, and one whitespace table. The lab can still credit a closing sentence that contains the expected opening time. |
+| 7.20, 7.22 | LOW | tests | Render test 7.20 failed once on a Linux check run of the release pull request and passed when run again. Render test 7.22 timed out once on a busy Mac and passed in both final full runs. |
+
+Limits that remain after the fixes. Most need a second storage failure or a second process on top of a first failure; a failed settings write alone can cause the one from 28:
+
+| From | What |
+|---|---|
+| 3 | The disk cannot confirm a new library, and saving the setup's setting then fails too: the new library is in use with the old setting. |
+| 28 | A confirmation is recorded, and writing `config.json` then fails: the confirmation stays with the old settings and no history entry. |
+| 32 | Another copy claims a handoff ticket while this copy is failing to save its return: the ticket can come back after it was solved. If taking a ticket back fails, the error names both files but a retry can still claim the extra copy. |
+| 2 | Cleanup after a failed library write removes nothing when `meta.json` cannot be read at that moment. |
+| 24 | A guard folder holding only attack files left by a development build from before these fixes is still refused by setup. Released builds do not leave that state. |
+| 20 | When a section reply has left out `flag_details` and a later reduction of the whole reply drops more fields, the `dropped_for_size` list is replaced and no longer names `flag_details`. |

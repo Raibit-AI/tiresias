@@ -77,7 +77,8 @@ function publicationWarning(origin: string, pending: LocalFailure): void {
   const warned = warnedPublications.get(origin);
   if (warned !== undefined && warned >= pending.next) return;
   const file = fileOf(path.join(rootDir(), HOSTS), origin); // path only; no disk check
-  const at = new Date(pending.next).toISOString();
+  const date = new Date(pending.next);
+  const at = Number.isFinite(date.getTime()) ? date.toISOString() : "an unrepresentable time far in the future";
   process.stderr.write(`Warning: Tiresias could not save the wait for ${origin} in ${JSON.stringify(file)}. Tiresias itself will keep waiting until ${at}. Other Tiresias processes and later runs may not know about this wait and could contact the site early. Pause other requests to ${origin} until ${at}.\n`);
   warnedPublications.set(origin, pending.next);
 }
@@ -220,6 +221,7 @@ export function reserve(origin: string, spacing: number, earliest: number, whenR
   if (!held) throw new SpacingError(`Tiresias stopped this request to ${origin} because another Tiresias process is updating this site's spacing, or the disk could not save this site's turn. Nothing was sent. Try again; Tiresias will wait briefly for the other process and recover a stopped process's lock by itself.`);
   now = Date.now();
   let reserved = false;
+  let failed = false;
   try {
     // The active lease is still held. Only an exact, safely read completion stamp can be waived.
     // One read also serves the exact robots-pass check; no extra ordinary-path filesystem work.
@@ -241,8 +243,12 @@ export function reserve(origin: string, spacing: number, earliest: number, whenR
     if (record.kind === "damaged") process.stderr.write(`Warning: Tiresias replaced the damaged spacing record for ${origin} at ${JSON.stringify(file)} after it was untouched for five minutes. This request now follows a fresh spacing record.${saved ? ` The old folder and its contents are saved at ${JSON.stringify(saved)}.` : ""}\n`);
     reserved = true;
     return slot;
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
-    try { releaseSpacingLock(file, held); } catch { throw publicationRefusal(origin, file); }
+    // Release registers its own retry; preserve an earlier refusal from the body.
+    try { releaseSpacingLock(file, held); } catch { if (!failed) throw publicationRefusal(origin, file); }
     if (reserved && local && localNext <= now) {
       localFailures.delete(origin);
       warnedPublications.delete(origin);
@@ -276,13 +282,14 @@ const alive = (pid: number) => {
   }
 };
 // v0.6 (Codex round 10): ONE bounded reader for lease metadata: no links followed, no blocking (a FIFO), a
-// regular file of ours, at most 256 bytes; anything else reads as nothing.
-export function readLeaseMeta(f: string): { pid?: number; token?: string } | undefined {
+// regular file of ours, at most 256 bytes. Cleanup distinguishes absence from an unknown read.
+type LeaseMeta = { pid?: number; token?: string };
+function readLease(f: string): LeaseMeta | "absent" | undefined {
   let fd: number;
   try {
     fd = fs.openSync(f, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);
-  } catch {
-    return undefined;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined;
   }
   try {
     const st = fs.fstatSync(fd);
@@ -297,7 +304,10 @@ export function readLeaseMeta(f: string): { pid?: number; token?: string } | und
     try { fs.closeSync(fd); } catch { return undefined; /* unknown: no token authorizes removal */ }
   }
 }
-const leaseToken = (f: string): string | undefined => readLeaseMeta(f)?.token;
+export function readLeaseMeta(f: string): LeaseMeta | undefined {
+  const record = readLease(f);
+  return record === "absent" ? undefined : record;
+}
 // Read like every store file (Codex round 84): no links followed, no blocking (a FIFO), a regular file of
 // ours, a few bytes at most. Anything else at that name is not a lease and counts as stale (removable).
 function activeStale(f: string): boolean | "absent" {
@@ -340,6 +350,8 @@ function activeStale(f: string): boolean | "absent" {
 // slot is moved to `until` if later. Shared by default for private calls and previews; no write without the lock.
 export function extendNext(origin: string, until: number): boolean {
   if (!sharesSpacing()) return false; // deliberately nothing to publish, not a failure
+  // Keep even an overflowing wait, at the largest deadline readSpacing accepts.
+  until = Number.isNaN(until) ? MAX_DATE_MS : Math.max(0, Math.min(until, MAX_DATE_MS));
   const previous = localFailures.get(origin);
   const pending = rememberPublication(origin, 0, until);
   let published = false;
@@ -414,7 +426,18 @@ const pause = (ms: number, signal: AbortSignal) =>
 // A paused creator may publish a live pid while a recoverer holds the guard. Refusal
 // still owes cleanup. Keep its descriptor open so its inode cannot be reused, and
 // retry the same guarded cleanup automatically, on later acquisitions and at shutdown.
-const refusedActive = new Map<string, () => boolean>();
+// Its refused inode and a completed replacement can both owe cleanup at one path.
+const refusedActive = new Map<string, Set<() => boolean>>();
+function registerActiveCleanup(f: string, clean: () => boolean): void {
+  let pending = refusedActive.get(f);
+  if (!pending) refusedActive.set(f, pending = new Set());
+  pending.add(clean);
+}
+function forgetActiveCleanup(f: string, clean: () => boolean): void {
+  const pending = refusedActive.get(f);
+  pending?.delete(clean);
+  if (!pending?.size) refusedActive.delete(f);
+}
 function rememberRefusedActive(f: string, fd: number, guard: string | null): () => boolean {
   let done = false;
   let timer: NodeJS.Timeout | undefined, retryMs = 50;
@@ -446,14 +469,44 @@ function rememberRefusedActive(f: string, fd: number, guard: string | null): () 
     done = true; // absent or replaced also settles our responsibility
     clearTimeout(timer); timer = undefined;
     try { fs.closeSync(fd); } catch { /* cleanup already settled */ }
-    refusedActive.delete(f);
+    forgetActiveCleanup(f, clean);
     forget();
     return true;
   };
-  refusedActive.set(f, clean);
+  registerActiveCleanup(f, clean);
   // A different request in this process may already hold a replacement at f.
   // Use a separate registry key so settling this refusal cannot forget that holder.
   const forget = holdLease(`${f}.refused-${fd}`, clean);
+  return clean;
+}
+// A complete lease needs only its token: its live pid excludes recovery and replacement.
+// Keep release/close-failure cleanup registered until absence or a readable owner settles it.
+function activeRemoval(f: string, token: string): () => boolean {
+  let done = false, retryMs = 50;
+  let timer: NodeJS.Timeout | undefined;
+  const clean = (): boolean => {
+    if (done) return true;
+    try {
+      const record = readLease(f);
+      if (!record) throw new Error("Request lease unreadable");
+      if (record !== "absent" && record.token === token) fs.rmSync(f, { force: true });
+    } catch {
+      registerActiveCleanup(f, clean);
+      if (!timer) {
+        timer = setTimeout(() => { timer = undefined; clean(); }, retryMs);
+        timer.unref();
+        retryMs = Math.min(retryMs * 2, 1000);
+      }
+      return false;
+    }
+    done = true;
+    clearTimeout(timer); timer = undefined;
+    forgetActiveCleanup(f, clean);
+    forget();
+    return true;
+  };
+  // Settling an older token must not forget a replacement holder at this path.
+  const forget = holdLease(`${f}.token-${token}`, clean);
   return clean;
 }
 export async function acquireActive(origin: string, signal: AbortSignal, onHeld?: () => void): Promise<() => void> {
@@ -466,8 +519,11 @@ export async function acquireActive(origin: string, signal: AbortSignal, onHeld?
   const giveUp = Date.now() + leaseWaitMs();
   for (;;) {
     // Memory-only on the ordinary path. Never overwrite a pending lifetime registration.
-    const cleanup = refusedActive.get(f);
-    if (cleanup && !cleanup()) throw creationRefusal();
+    const pending = refusedActive.get(f);
+    let unsettled = false;
+    // Try every obligation even if an earlier one remains blocked.
+    if (pending) for (const clean of pending) if (!clean()) unsettled = true;
+    if (unsettled) throw creationRefusal();
     if (writer) {
       try {
         const token = randomBytes(12).toString("hex");
@@ -527,23 +583,15 @@ export async function acquireActive(origin: string, signal: AbortSignal, onHeld?
           // names this living process, so no other process can judge it stale or remove
           // and replace it while we run. The token check proves the file is still ours;
           // nothing else can replace it between that check and removal. No guard is needed.
-          if (complete) {
-            try {
-              if (leaseToken(f) === token) fs.rmSync(f, { force: true });
-            } catch { /* refuse */ }
-          }
+          if (complete) activeRemoval(f, token)();
           throw creationRefusal();
         }
         // v0.6 (Codex round 7): removed only while it still holds OUR token, so a lease another process took
         // (after ours was judged stale) is never deleted by us, here or by the shutdown cleanup (lifetime.ts).
-        const remove = () => {
-          if (leaseToken(f) === token) fs.rmSync(f, { force: true });
-        };
-        const forget = holdLease(f, remove);
+        const remove = activeRemoval(f, token);
         onHeld?.();
         return () => {
           remove();
-          forget();
         };
       } catch (e) {
         if (e instanceof SpacingError) throw e;

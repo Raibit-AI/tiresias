@@ -193,7 +193,9 @@ holding a copy is broken into), here is what to do. Each step is free and takes 
   make a new one, and put it where the old one was. Tiresias reads it fresh, so nothing else changes.
 - **The meaning check's endpoint key** (`TIRESIAS_GUARD_KEY`, only if your embedding endpoint needs one): whoever has
   it can use that endpoint as you. Tiresias never stores it; it reads the variable each time it calls. Revoke the key
-  where the endpoint issued it, make a new one, and set the variable again. Nothing else changes.
+  where the endpoint issued it, make a new one, and set the variable again. A new command picks it up at once. A
+  `tiresias mcp` server that is already running keeps the old value: put the new key in the settings that start
+  the server and restart it.
 
 Rotations are written to history and shown in `tiresias log`.
 

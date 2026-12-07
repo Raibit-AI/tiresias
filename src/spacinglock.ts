@@ -20,11 +20,11 @@ const gone = (pid: number): boolean => {
 };
 type Owner = { pid: number; token?: string };
 type Record = { owner?: Owner; mtimeMs: number; readAt: number };
-function read(file: string): Record | undefined {
+function read(file: string): Record | "absent" | undefined {
   const readAt = Date.now();
   let fd: number;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK); }
-  catch { return; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined; }
   let record: Record | undefined;
   try {
     const st = fs.fstatSync(fd);
@@ -42,8 +42,8 @@ function read(file: string): Record | undefined {
   finally { try { fs.closeSync(fd); } catch { record = undefined; } }
   return record;
 }
-function stale(record: Record | undefined): boolean {
-  if (!record) return false;
+function stale(record: Record | "absent" | undefined): boolean {
+  if (!record || record === "absent") return false;
   // Judge the empty snapshot at the time reading began. A breaker paused AFTER reading a
   // young empty file must not age that snapshot into permission to remove its now-live writer.
   if (!record.owner) return record.readAt - record.mtimeMs > OWNERLESS_LOCK_MS;
@@ -131,7 +131,7 @@ function rememberRefused(lock: string, owner: { fd: number } | { token: string }
           } else {
             const record = read(lock);
             if (!record) throw new Error("Spacing lock unreadable");
-            ours = record.owner?.token === owner.token;
+            ours = record !== "absent" && record.owner?.token === owner.token;
           }
           if (ours) fs.rmSync(lock, { force: true });
         }
@@ -144,6 +144,7 @@ function rememberRefused(lock: string, owner: { fd: number } | { token: string }
     return true;
   };
   refused.set(lock, clean);
+  retry();
   return clean;
 }
 
@@ -210,9 +211,16 @@ export function takeSpacingLock(file: string, waitMs = SPACING_LOCK_WAIT_MS): st
   }
 }
 export function releaseSpacingLock(file: string, token: string): void {
+  const lock = file + ".lock";
   try {
     // A token read also protects against a replaced file (including owner-side changes). Within
     // the protocol, a live holder cannot be replaced, so no recovery guard is needed on release.
-    if (read(file + ".lock")?.owner?.token === token) fs.rmSync(file + ".lock", { force: true });
+    const record = read(lock);
+    if (!record) throw new Error("Spacing lock unreadable");
+    if (record !== "absent" && record.owner?.token === token) fs.rmSync(lock, { force: true });
+  } catch (e) {
+    // The release is unfinished. Retry later under the breaker guard, once per call.
+    rememberRefused(lock, { token });
+    throw e;
   } finally { held.delete(token); }
 }

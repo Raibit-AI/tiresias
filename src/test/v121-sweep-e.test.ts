@@ -50,6 +50,23 @@ function io(t: TestContext, label: (p: string) => string | undefined) {
 const fileOrder = (name: string) => [`open ${name}`, `write ${name}`, `fsync ${name}`, `close ${name}`];
 const dirOrder = (name = "directory") => [`open ${name}`, `fsync ${name}`, `close ${name}`];
 
+function spacingWriteFault(t: TestContext, file: string, fault: () => number) {
+  const fds = new Set<number>(), open = fs.openSync, write = fs.writeSync, close = fs.closeSync;
+  let hits = 0;
+  t.mock.method(fs, "openSync", ((p: fs.PathLike, ...args: any[]) => {
+    const fd = (open as any)(p, ...args), name = String(p);
+    // The stamp temp, never the lock owner write; forget closed fds before reuse.
+    if (name.startsWith(`${file}.${process.pid}.`) && name.endsWith(".tmp")) fds.add(fd);
+    return fd;
+  }) as typeof open);
+  t.mock.method(fs, "closeSync", (fd: number) => { fds.delete(fd); close(fd); });
+  t.mock.method(fs, "writeSync", ((fd: number, ...args: any[]) => {
+    if (fds.has(fd)) { hits++; return fault(); }
+    return (write as any)(fd, ...args);
+  }) as typeof write);
+  return () => hits;
+}
+
 test("E2 proportion: one receipts call writes fifty rows before one file sync", async t => {
   const h = home(), dir = path.join(h, "receipts");
   const rows = Array.from({ length: 50 }, (_, i) => ({ quote: `quote ${i}`, url: "https://example.test/", section: i, fetched_at: new Date().toISOString() }));
@@ -144,11 +161,13 @@ test("E1: failed spacing persistence refuses every reservation and removes temps
   fs.mkdirSync(file);
   assert.throws(() => reserve(origin, 30_000, 0), SpacingError, "a reservation whose record is a directory must fail closed");
   fs.rmdirSync(file);
-  const write = fs.writeSync, rename = fs.renameSync;
+  const rename = fs.renameSync;
   for (const code of ["ENOSPC", "EACCES"]) {
-    t.mock.method(fs, "writeSync", (() => { throw Object.assign(new Error(code), { code }); }) as typeof write);
+    const hits = spacingWriteFault(t, file, () => { throw Object.assign(new Error(code), { code }); });
     assert.throws(() => reserve(origin, 30_000, 0), SpacingError, `${code} must not admit an unrecorded slot`);
+    assert.equal(hits(), 1, `${code} must fire on the spacing stamp write`);
     t.mock.restoreAll();
+    assert.deepEqual(fs.readdirSync(dir), [], `${code} leaves no temps or lock`);
   }
   t.mock.method(fs, "renameSync", (() => { throw new Error("rename failed"); }) as typeof rename);
   assert.throws(() => reserve(origin, 30_000, 0), SpacingError);
@@ -162,9 +181,13 @@ test("E1: failed spacing persistence refuses every reservation and removes temps
 });
 
 test("E1: short spacing writes produce SpacingError", t => {
-  const h = home(), dir = path.join(h, "hosts"); fs.mkdirSync(dir);
-  t.mock.method(fs, "writeSync", (() => 1) as typeof fs.writeSync);
-  assert.throws(() => reserve("https://short.example", 30_000, 0), SpacingError, "a short spacing write must not admit an unrecorded slot");
+  const h = home(), origin = "https://short.example", dir = path.join(h, "hosts"); fs.mkdirSync(dir);
+  const file = path.join(dir, store.sha256(origin).slice(0, 32));
+  const hits = spacingWriteFault(t, file, () => 1);
+  assert.throws(() => reserve(origin, 30_000, 0), SpacingError, "a short spacing write must not admit an unrecorded slot");
+  assert.equal(hits(), 1, "the short write must fire on the spacing stamp");
+  t.mock.restoreAll();
+  assert.deepEqual(fs.readdirSync(dir), [], "a short spacing write leaves no temps or lock");
 });
 
 test("E1: failed lock cleanup cannot hide SpacingError", t => {
@@ -334,8 +357,7 @@ test("E2: failed profile retirement sync leaves permission records intact", t =>
   fs.writeFileSync(path.join(p.folder, "spent-use"), "spent");
   t.mock.method(fs, "fsyncSync", () => { throw new Error("retirement sync failed"); });
   assert.throws(() => profiles.remove("retire", { yes: true }), /retirement sync failed/, "a profile cannot report removal before its retirement is synced");
-  const gone = fs.readdirSync(parent).find(n => n.startsWith(".removing-"))!;
-  assert.equal(fs.readFileSync(path.join(parent, gone, "spent-use"), "utf8"), "spent");
+  assert.equal(fs.readFileSync(path.join(p.folder, "spent-use"), "utf8"), "spent");
 });
 
 test("E2: refused profile retirement persists restoration of the original name", t => {
@@ -348,7 +370,12 @@ test("E2: refused profile retirement persists restoration of the original name",
     } else if (String(b) === p.folder) events.push("restore name");
   });
   assert.throws(() => profiles.remove("restore", { yes: true }), /has a signing key/);
-  assert.ok(events.lastIndexOf("fsync profiles") > events.indexOf("restore name"), "restoring a refused profile must persist its name");
+  const restored = events.indexOf("restore name");
+  assert.ok(restored >= 0, "the refused profile must be restored to its original name");
+  assert.ok(events.lastIndexOf("fsync profiles") > restored, "restoring a refused profile must persist its name");
+  assert.ok(fs.statSync(p.folder).isDirectory(), "the original profile folder must exist");
+  assert.equal(fs.readFileSync(path.join(p.folder, "keys", keys.KEY_FILE), "utf8"), "late owner key");
+  assert.deepEqual(fs.readdirSync(parent).filter(n => n.startsWith(".removing-")), [], "restoration must leave no retired folder");
 });
 
 test("E2: interrupted profile removal persists retirement before cleanup", t => {

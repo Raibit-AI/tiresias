@@ -395,12 +395,15 @@ export function writeConfig(change: (o: Record<string, unknown>) => void | boole
       // Nobody broke the lock meanwhile (this process was not suspended past its stale age).
       if (!stillOwned(file, token)) throw new ConfigError(busy(file));
       fs.renameSync(tmp, file);
-      syncDirectory(path.dirname(file));
     } catch (e) {
       fs.rmSync(tmp, { force: true });
       throw e;
     }
+    // The rename committed the value: finish related records before reporting a sync failure.
+    let syncFailed = false;
+    try { syncDirectory(path.dirname(file)); } catch { syncFailed = true; }
     after?.(obj);
+    if (syncFailed) throw new ConfigError("The change TOOK EFFECT, but the disk could not confirm it was saved. Do not repeat the change; check the disk before making further changes.");
     return obj;
   } finally {
     releaseLock(file, token);

@@ -10,6 +10,8 @@ Shared waits:
 
 P.2 changes the public promise about waits shared between running copies and later runs. A failing disk or another Tiresias copy can trigger this case; a page cannot.
 
+Update every copy that shares a store together: stop them all, update, then start them again. A copy of 1.2.0 or older that is still running clears a spacing lock after five seconds without checking who holds it, so it can take a lock from a 1.2.1 copy that is paused.
+
 - Failed saves of waits are no longer silently ignored. This running copy keeps the wait in memory. A request using shared spacing is refused if its turn cannot be saved, and an unreadable spacing record is left unchanged.
 - A damaged spacing record stops the request. Tiresias replaces it automatically on the next request using shared spacing after it has been untouched for five minutes, with a warning. You do not need to delete anything.
 - Spacing locks record which copy holds them. A lock left by a stopped copy is cleared automatically once that copy is gone. A paused copy keeps its lock while it is still alive. Tiresias waits about two seconds for a busy lock before refusing the request instead of guessing a turn.
@@ -52,6 +54,27 @@ Timestamp proofs:
 
 - Each timestamp calendar is asked until its own reply with a Bitcoin report is recorded. A report elsewhere in the proof no longer counts as that calendar's answer. The 14 day retry window still applies to batches with a Bitcoin report; the report is still not checked against Bitcoin here.
 - Concurrent upgrades merge their proofs and recorded answers under the batch lock, so one save does not replace another copy's additions. Invalid or oversized additions are refused before saving. A held lock is reported as a skipped batch.
+
+From the outside review of this release:
+
+CodeRabbit reviewed the release pull request and raised 34 findings. Codex checked each one against the code and found 33 real and one partly real. Twenty one were answered before the release: three in the documents, three in tests, and the rest below. Thirteen wait for the next release. They are listed in `docs/v1.2/findings.md` with the limits that remain.
+
+- A store path containing `..` (for example `TIRESIAS_HOME=/a/b/../store`) no longer makes a command hang while it creates the store folder.
+- A site that asks for an enormous Crawl-delay no longer leaves a spacing record that Tiresias then treats as damaged. The wait is held to the latest date that can be stored, and the request is refused as for any wait over 30 seconds.
+- A section read of a page with very large flag lists no longer comes back a few characters per page. When the diagnostics would leave less than 1 KiB for text, section and tab replies leave out the page's `flag_details` and name it in `dropped_for_size`. Flag codes, `flags_dropped` and counts stay. A translation can still add its own details, and a later reduction of the whole reply can replace the list in `dropped_for_size`.
+- A request lease whose cleanup fails (a close, a read or a removal the disk refuses) is kept and tried again by this copy instead of being left behind. A spacing lock that cannot be released is tried again the same way, and the failure is still reported to the caller.
+- Local reads that start together share one load of the meaning check's library instead of each loading its own copy. Each read keeps its own time limit and cancellation, and the shared load stops only when every read waiting for it has given up.
+- A setup or import that fails before the new library is switched in tries to remove the files it wrote. Files can remain if `meta.json` cannot be read or the cleanup itself fails. A first setup that was interrupted can be run again.
+- When a change has been made but the disk cannot confirm it was saved, setup, import, settings changes and confirmations try to finish their remaining records and then fail with a message that the change took effect. Do not repeat the command; check the disk first. A later write can still fail. The old library files are kept when the library's own final save could not be confirmed.
+- When the disk cannot confirm the rename, `profile remove` tries to give the folder its name back before anything is deleted. If that fails or the name has been taken, the folder stays whole in a hidden folder named in the error.
+- When a handoff ticket is put back after an unsolved resume and the disk cannot confirm it, Tiresias tries to take the ticket back and keeps its claim for the usual later recovery. If taking it back also fails, the command stops with an error naming both files. Stop retrying that ticket until the extra file is removed; the code does not block every retry.
+
+Limits that remain from that review. Most need a second storage failure, or a second process at the wrong moment, on top of a first failure. A failed settings write alone can cause the second one:
+
+- If the disk cannot confirm a new library and saving the setup's setting then also fails, the new library is in use with the old setting. Run `tiresias guard setup` again once the disk is healthy.
+- If a confirmation is recorded and writing `config.json` then fails, the confirmation stays recorded with the old settings and no history entry is written.
+- If another copy claims a handoff ticket while this copy is failing to save its return, the ticket can come back after it was solved. If taking a ticket back fails, a retry can claim the extra copy.
+- Cleaning up after a failed library write is best effort. If `meta.json` cannot be read at that moment, nothing is removed.
 
 Keeping records:
 
