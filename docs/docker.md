@@ -116,6 +116,7 @@ Other apps take the same command and arguments.
   `-v "$HOME/.tiresias:/home/node/.tiresias"`. The folder must belong to uid 1000 inside the container (on Linux,
   `sudo chown -R 1000:1000 ~/.tiresias` or run with `--user "$(id -u):$(id -g)"`; Docker Desktop on a Mac maps
   ownership for you).
+- **One container per store at a time.** Tiresias tells which running copy holds a lock by its process number, and each container numbers its processes separately. Two containers using the same volume at once (the server and a `read` command, say) can each take the other for a stopped copy and clear its lock, so waits between requests to a site may not be shared between them. To run a command while the server is up, give it its own volume, or accept that the two may contact a site closer together than it asked. The same goes for a container and a copy outside Docker sharing one folder.
 - **A Google Web Risk key** lives outside the store (`~/.config/tiresias/secrets.env`). Mount that folder read-only
   to use it: `-v "$HOME/.config/tiresias:/home/node/.config/tiresias:ro"`. Do not pass the key with `-e` on the
   command line: it would sit in your app's settings and in the process list.

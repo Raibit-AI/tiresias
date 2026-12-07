@@ -477,3 +477,19 @@ Limits that remain after the fixes. Most need a second storage failure or a seco
 | 2 | Cleanup after a failed library write removes nothing when `meta.json` cannot be read at that moment. |
 | 24 | A guard folder holding only attack files left by a development build from before these fixes is still refused by setup. Released builds do not leave that state. |
 | 20 | When a section reply has left out `flag_details` and a later reduction of the whole reply drops more fields, the `dropped_for_size` list is replaced and no longer names `flag_details`. |
+
+### The second review (2026-12-07)
+
+CodeRabbit reviewed the answers above and raised sixteen more findings. Codex checked each: fifteen real and one partly real. One was fixed before the release: the recovery added for an interrupted first setup accepted several identical copies of the imported texts even when another library generation had attack records and no imported texts, which could drop a newer collection after two storage failures. Setup now refuses in that case and changes nothing. Five were answered in the documents (a later error can replace the "took effect" message; move a hidden profile folder back before another removal; run profile removals one at a time; only the first piece of a split block carries its receipt; one container per store). Ten wait for the next release, listed below with the code fix for containers and one more case Banks noted while reading the setup fix:
+
+| Level | Where | What |
+|---|---|---|
+| MEDIUM | spacing locks, containers | Lock owners are identified by process number only. Copies in separate containers sharing one store can clear each other's live spacing locks. Stated as a limit in `docs/docker.md`; the fix records where each owner runs. New in 1.2.1 for spacing locks; request leases had the same gap before. |
+| LOW | meaning check | A read that joins a shared library load in the instant after its last waiter gave up waits for that load to stop, then starts again. If its own time runs out first, the reply says the meaning check did not run. |
+| LOW | settings | When a settings change took effect but the disk could not confirm it, the message begins "Not changed." before saying that the change took effect. The second half is the true one. |
+| LOW | setup | The new refusal covers a missing `meta.json`. When `meta.json` is damaged instead, and one copy of the imported texts survives beside attack records whose own imported texts are gone, setup still rebuilds from that one copy. |
+| LOW | setup | If `meta.json` is already damaged and a new library write then fails for lack of space, the files of that attempt are not removed, and setup stays blocked after space is freed until the guard files are sorted out by hand. |
+| LOW | shared waits | The function that saves a completed request's wait accepts a value no date can hold if called directly. The queue never passes one. |
+| MEDIUM | request leases | Three recovery cases after a storage error on a lease's recovery guard (its owner record cannot be written or read; two of them also need a copy that was paused for over five minutes) can leave the guard file behind. Requests to the site can stay blocked, even after a restart, until the guard file is removed by hand. |
+| LOW | profiles | Two `profile remove` commands running at the same moment: one can clear the other's hidden folder before the other has finished, so a failed removal's error can name a folder that is already gone. Stated in the README; the fix protects a removal in progress from cleanup. |
+| LOW | tests | Three of the new tests prove less than they say or can fail on a busy machine: descriptor reuse, the wait for descriptors to close, and the settings sync order. |

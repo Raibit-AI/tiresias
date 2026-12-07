@@ -1237,6 +1237,15 @@ function setupImported(): ImportedRow[] {
   const dir = subDir(GUARD_DIR, false);
   const names = dir ? fs.readdirSync(dir) : [];
   const candidates = names.filter(name => name === F.imported || /^g-[0-9a-f]{16}-imported\.jsonl$/.test(name));
+  if (!damaged && candidates.length) {
+    const imports = new Set(candidates);
+    // Interrupted first setups write imports first; attack-only generations may have lost newer texts.
+    const missing = names.some(name => {
+      const attack = /^(g-[0-9a-f]{16}-)?attacks\.(?:f32|jsonl)$/.exec(name);
+      return attack !== null && !imports.has((attack[1] ?? "") + F.imported);
+    });
+    if (missing) throw new ConfigError("guard/meta.json is missing and the imported texts cannot be recovered because a generation has attack records but no imported file. Nothing was changed.");
+  }
   if (candidates.length === 1) return readImported(candidates[0], true);
   if (!damaged && candidates.length > 1) {
     // Unpublished first-setup attempts can leave several copies of the same imported texts.

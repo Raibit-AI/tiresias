@@ -340,6 +340,24 @@ for (const same of [true, false]) {
   });
 }
 
+for (const count of [1, 2]) for (const prefix of ["g-1111222233334444-", ""]) for (const attackFile of ["attacks.f32", "attacks.jsonl"]) {
+  test(`24: missing selector with ${count} imported candidates and ${prefix ? "generation" : "legacy"} ${attackFile} without imports refuses`, async t => {
+    const home = profile(`attack-only-${count}-${prefix || "legacy"}-${attackFile}`), dir = path.join(home, "guard"), emb = endpoint(t);
+    fs.mkdirSync(dir, { mode: 0o700 });
+    const row = { c: "kept", t: passage, h: guard.textHash(passage) };
+    for (const generation of ["0123456789abcdef", "fedcba9876543210"].slice(0, count)) {
+      fs.writeFileSync(path.join(dir, `g-${generation}-imported.jsonl`), JSON.stringify(row) + "\n");
+      fs.writeFileSync(path.join(dir, `g-${generation}-attacks.f32`), "older vectors");
+    }
+    fs.writeFileSync(path.join(dir, prefix + attackFile), "newer attack records without imported texts");
+    const before = Object.fromEntries(fs.readdirSync(dir).map(name => [name, hash(fs.readFileSync(path.join(dir, name)))]));
+    await assert.rejects(guard.setup({ url, model: "fake", ordinary: ordinary(home) }),
+      /meta.json is missing and the imported texts cannot be recovered because a generation has attack records but no imported file\. Nothing was changed\./);
+    assert.equal(emb.calls, 0);
+    assert.deepEqual(Object.fromEntries(fs.readdirSync(dir).map(name => [name, hash(fs.readFileSync(path.join(dir, name)))])), before);
+  });
+}
+
 for (const leftover of ["staging", "damaged", "wrong suffix", "directory", "other file"] as const) {
   test(`24: first setup with only ${leftover} entries`, async t => {
     const home = profile(`temporary-${leftover.replaceAll(" ", "-")}`), emb = endpoint(t);
