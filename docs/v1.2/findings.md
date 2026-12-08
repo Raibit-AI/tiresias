@@ -492,4 +492,13 @@ CodeRabbit reviewed the answers above and raised sixteen more findings. Codex ch
 | LOW | shared waits | The function that saves a completed request's wait accepts a value no date can hold if called directly. The queue never passes one. |
 | MEDIUM | request leases | Three recovery cases after a storage error on a lease's recovery guard (its owner record cannot be written or read; two of them also need a copy that was paused for over five minutes) can leave the guard file behind. Requests to the site can stay blocked, even after a restart, until the guard file is removed by hand. |
 | LOW | profiles | Two `profile remove` commands running at the same moment: one can clear the other's hidden folder before the other has finished, so a failed removal's error can name a folder that is already gone. Stated in the README; the fix protects a removal in progress from cleanup. |
-| LOW | tests | Three of the new tests prove less than they say or can fail on a busy machine: descriptor reuse, the wait for descriptors to close, and the settings sync order. |
+| LOW | tests | Two of the new tests prove less than they say: descriptor reuse and the settings sync order. A third test failed on a Linux runner after waiting 20 `setImmediate` turns for descriptors to close. It now waits up to five seconds using `performance.now()`. |
+
+### The third look (2026-12-07)
+
+CodeRabbit read the answers to the second review and raised three notes, all about the wording of the documents. Each was checked against the code and the documents were corrected before the release. Two limits are stated more exactly as a result.
+
+| Level | Where | What |
+|---|---|---|
+| LOW | setup | With `meta.json` missing, setup checks that each generation with attack records has an imported file. It does not compare the two. An imported file that was emptied, beside attack records made from imported texts, is accepted, and setup rebuilds from the starter list alone. |
+| MEDIUM | locks, containers | The process number limit above is not only about spacing locks. It affects the locks for spacing, request leases, browsing, saved records and signing key rotations. Settings locks and the recovery guards of request leases are never cleared automatically. `docs/docker.md` now says not to run two containers on one store at the same time, and that a command given its own volume does not see the server's saved waits. |
