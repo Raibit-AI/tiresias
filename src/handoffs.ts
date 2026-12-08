@@ -17,7 +17,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readItem, removeItem, writeItem } from "./itemfiles.js";
-import { cliSafeId, isPrivate, subDir } from "./store.js";
+import { syncDirectory, cliSafeId, isPrivate, subDir } from "./store.js";
 import { parseTarget } from "./translate.js";
 import { TiresiasError } from "./errors.js";
 
@@ -150,6 +150,7 @@ export function claim(id: string, keepDays: number, now = Date.now()): Claim | n
   const name = `.claimed-${id}.${String(Date.now()).padStart(13, "0")}.${randomBytes(8).toString("hex")}`;
   try {
     fs.renameSync(path.join(d, id + ".json"), path.join(d, name));
+    syncDirectory(d);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; // another resume claimed it first
     throw e;
@@ -162,10 +163,27 @@ export function release(c: Claim, solved: boolean): void {
   if (!d) return;
   const from = path.join(d, c.name);
   if (solved) return void removeItem(d, c.name);
+  const to = path.join(d, c.ticket.id + ".json");
+  let linked = false;
   try {
-    fs.linkSync(from, path.join(d, c.ticket.id + ".json"));
+    fs.linkSync(from, to);
+    linked = true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  try {
+    syncDirectory(d); // persist the restored ticket before removing its claim name
+  } catch (e) {
+    if (linked) {
+      try {
+        const claim = fs.lstatSync(from), restored = fs.lstatSync(to, { throwIfNoEntry: false });
+        // Undo only our link; a different ticket may have taken the public name meanwhile.
+        if (restored && restored.dev === claim.dev && restored.ino === claim.ino) fs.unlinkSync(to);
+      } catch {
+        throw new HandoffError(`The handoff restoration sync failed, and its duplicate public link could not be removed. The claim was kept at ${from} for recovery. Stop retrying this ticket until the duplicate public link at ${to} is removed.`);
+      }
+    }
+    throw e;
   }
   removeItem(d, c.name);
 }
@@ -177,7 +195,8 @@ function restoreStale(d: string, now: number): void {
       const st = fs.lstatSync(path.join(d, n));
       if (!st.isFile() || now - Number(m[2]) < CLAIM_STALE_MS) continue;
       release({ ticket: { id: m[1] } as Ticket, name: n }, false);
-    } catch {
+    } catch (e) {
+      if (e instanceof HandoffError) throw e; // a failed undo needs the owner's attention
       // gone meanwhile
     }
   }

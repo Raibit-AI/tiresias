@@ -135,7 +135,7 @@ test("W-34: an outline read lists numbers and headings only, and a revisit gets 
   assert.deepEqual(keys(first.untrusted_content), ["outline", "page", "pages", "section_count", "title"]);
   for (const s of first.untrusted_content.outline) assert.deepEqual(Object.keys(s), ["section", "heading"]);
   assert.equal(first.untrusted_content.pages, 1, "no pages for links or forms");
-  // The bare revisit asks for page 1, so it is not the one-line "unchanged" answer.
+  // A bare revisit still returns page 1 from the unchanged copy.
   const again = await read({ url: site.url + "/long" });
   assert.equal(again.status, "unchanged");
   assert.deepEqual(keys(again), [...PAGE_TOP, "message"].sort());
@@ -654,7 +654,7 @@ test("W-34: shell rendering uses one engine call and one history line; off never
 
 // ---- 9. default mode is unchanged ----
 
-test("W-34: default mode answers byte for byte as the parent commit did, and its tool list is the same but for one named addition", async () => {
+test("W-34: default mode matches the parent except for the named field fixes", async () => {
   const fixture = JSON.parse(fs.readFileSync(new URL("../../src/test/fixtures/v12-default-parent.json", import.meta.url), "utf8"));
   assert.equal(fixture.commit, "d4db1ce");
   try {
@@ -668,9 +668,30 @@ test("W-34: default mode answers byte for byte as the parent commit did, and its
     delete read.inputSchema.properties.receipts;
     assert.equal(JSON.stringify(tools), fixture.tools);
     assert.deepEqual(now.history, fixture.history, "history recording matches the parent");
-    assert.deepEqual(now.receipts, fixture.receipts, "receipt recording matches the parent");
+    // Field fixes: a plain unchanged read now returns and records the same outline as the first read.
+    // Keep the historical fixture intact; spell out that additional receipt group and the two wording changes (these calls refetch identical bodies).
+    const replies = fixture.replies.map((r: string) => JSON.parse(r));
+    const contents = replies.map((r: { content: { text: string }[] }) => JSON.parse(r.content[0].text));
+    const outline = contents[0];
+    const revisit = contents[3];
+    assert.equal(revisit.untrusted_content.outline, undefined, "the historical reply withheld its outline");
+    revisit.counts = structuredClone(outline.counts);
+    revisit.untrusted_content = structuredClone(outline.untrusted_content);
+    revisit.message = "Unchanged since <time>. Fetched again; identical content.";
+    for (const c of contents) {
+      if (c.message === "Unchanged since <time>. Answered from the local cache.")
+        c.message = "Unchanged since <time>. Fetched again; identical content.";
+      if (c.untrusted_content?.hint === "Call read again with section N for full text, question for quoted passages, or page for more of the outline.")
+        c.untrusted_content.hint = "Call read again with section N for full text, question for quoted passages, or page for more of the outline, links or forms.";
+    }
+    const beforeRevisit = contents.slice(0, 3).reduce((n: number, c: any) => n + c.counts.receipts, 0);
+    const expectedReceipts = [...fixture.receipts.slice(0, beforeRevisit), ...fixture.receipts.slice(0, outline.counts.receipts), ...fixture.receipts.slice(beforeRevisit)];
+    assert.deepEqual(now.receipts, expectedReceipts, "receipt recording adds exactly the repeated outline");
     assert.equal(now.replies.length, fixture.replies.length);
-    for (let i = 0; i < now.replies.length; i++) assert.equal(now.replies[i], fixture.replies[i], `reply ${i}`);
+    for (let i = 0; i < now.replies.length; i++) {
+      replies[i].content[0].text = JSON.stringify(contents[i]);
+      assert.equal(now.replies[i], JSON.stringify(replies[i]), `reply ${i}`);
+    }
   } finally {
     process.env.TIRESIAS_HOME = home;
   }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, test } from "node:test";
@@ -12,13 +14,15 @@ import { callContext, type CallContext } from "../context.js";
 import { snapshotConfig } from "../config.js";
 import { probeOrigin } from "../doors.js";
 import { politeFetch } from "../fetcher.js";
-import { extendNext } from "../hosts.js";
+import { extendNext, SpacingError } from "../hosts.js";
 import { Turns, noteDelay } from "../queue.js";
 import { getRobots } from "../rules.js";
 import { safeFetch, withSignal } from "../safety.js";
 import { loadSites } from "../sites.js";
 import { sha256 } from "../store.js";
 import { freshHome, html, neverAsk, serve, text, type TestServer } from "./helper.js";
+
+import { heldResponse, waitForEvent } from "./rendezvous.js";
 
 const SPACING = 400;
 process.env.TIRESIAS_HOST_SPACING_MS = String(SPACING);
@@ -79,19 +83,21 @@ test("visit: only the owner of a shared in-flight robots fetch gets an early pag
   freshHome();
   let seen!: () => void;
   const robotsSeen = new Promise<void>(r => { seen = r; });
-  let finish!: () => void;
+  const held = heldResponse();
   const s = await start((req, res) => {
     if (req.url !== "/robots.txt") return text(res, "page");
-    finish = () => text(res, "User-agent: *\nAllow: /");
+    held.hold(() => text(res, "User-agent: *\nAllow: /"));
     seen();
   });
   const first = read(s.url + "/owner");
-  await robotsSeen;
-  const second = read(s.url + "/waiter");
-  // Policy reaches getRobots before yielding; drain its promise continuations before answering.
-  await new Promise<void>(r => setImmediate(r));
-  finish();
-  await Promise.all([first, second]);
+  try {
+    await waitForEvent(robotsSeen, first, "owner robots request", 60_000);
+    const second = read(s.url + "/waiter");
+    // Policy reaches getRobots before yielding; drain its promise continuations before answering.
+    await new Promise<void>(r => setImmediate(r));
+    held.release();
+    await Promise.all([first, second]);
+  } finally { held.release(); }
   assert.deepEqual(s.arrivals.map(h => h.path), ["/robots.txt", "/owner", "/waiter"]);
   early(s.arrivals[1].at - s.arrivals[0].at);
   full(s.arrivals[2].at - s.arrivals[1].at);
@@ -102,20 +108,22 @@ test("visit: an intervening queued request defeats the local pass", async () => 
   freshHome();
   let seen!: () => void;
   const robotsSeen = new Promise<void>(r => { seen = r; });
-  let finish!: () => void;
+  const held = heldResponse();
   const s = await start((req, res) => {
     if (req.url !== "/robots.txt") return text(res, "page");
-    finish = () => text(res, "User-agent: *\nAllow: /");
+    held.hold(() => text(res, "User-agent: *\nAllow: /"));
     seen();
   });
   const owner = read(s.url + "/owner");
-  await robotsSeen;
   const turns = new Turns();
-  const probe = safeFetch(s.url + "/probe", { beforeRequest: (u, signal) => turns.take(u, SPACING / 1000, signal) })
-    .finally(() => turns.giveBack());
-  await new Promise<void>(r => setImmediate(r));
-  finish();
-  await Promise.all([owner, probe]);
+  try {
+    await waitForEvent(robotsSeen, owner, "owner robots request", 60_000);
+    const probe = safeFetch(s.url + "/probe", { beforeRequest: (u, signal) => turns.take(u, SPACING / 1000, signal) })
+      .finally(() => turns.giveBack());
+    await new Promise<void>(r => setImmediate(r));
+    held.release();
+    await Promise.all([owner, probe]);
+  } finally { held.release(); turns.giveBack(); }
   assert.deepEqual(s.arrivals.map(h => h.path), ["/robots.txt", "/probe", "/owner"]);
   full(s.arrivals[1].at - s.arrivals[0].at);
   full(s.arrivals[2].at - s.arrivals[1].at);
@@ -128,6 +136,15 @@ test("visit: changed shared last/next, a lock, malformed state and write failure
     const s = await start();
     const file = hostFile(home, s.url);
     const rename = fs.renameSync;
+    const holder = kind === "lock" ? spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      process.once("message", () => setTimeout(() => {
+        fs.rmSync(process.argv[1], { force: true });
+        process.disconnect();
+      }, Number(process.argv[2])));
+      process.send("ready");
+    `, file + ".lock", String(SPACING / 2)], { stdio: ["ignore", "ignore", "inherit", "ipc"] }) : undefined;
+    const exited = holder && new Promise<void>(resolve => holder.once("exit", () => resolve()));
     let changed = false;
     // Interpose immediately after robots completion is written, before the page can reserve.
     fs.renameSync = ((from, to) => {
@@ -144,15 +161,31 @@ test("visit: changed shared last/next, a lock, malformed state and write failure
       if (kind === "parse") fs.writeFileSync(file, "{broken", { mode: 0o600 });
       // reserve's lock: install it after completion releases its own lock.
       if (kind === "lock") queueMicrotask(() => {
-        fs.writeFileSync(file + ".lock", "busy", { mode: 0o600 });
-        setTimeout(() => fs.rmSync(file + ".lock", { force: true }), SPACING / 2);
+        // The ready child releases independently while reserve waits synchronously.
+        fs.writeFileSync(file + ".lock", JSON.stringify({ pid: holder!.pid, token: "other-holder" }), { mode: 0o600 });
+        holder!.send("release");
       });
     }) as typeof fs.renameSync;
     try {
-      await read(s.url + "/page");
+      if (holder) await once(holder, "message");
+      if (kind === "write" || kind === "parse") {
+        await assert.rejects(read(s.url + "/page"), SpacingError);
+        assert.deepEqual(s.arrivals.map(h => h.path), ["/robots.txt"], "failed page reservation sends no page request");
+      } else {
+        await read(s.url + "/page");
+        // Banks (P.2 step 2): with no unlocked estimate left, "lock" waits for the other holder, then the unchanged
+        // robots stamp is waived exactly as the robots/page pair rule allows; the other kinds keep full spacing.
+        if (kind === "lock") assert.ok(s.arrivals[1].at - s.arrivals[0].at >= SPACING / 2 - 15, "waited for the other holder");
+        else full(s.arrivals[1].at - s.arrivals[0].at);
+      }
       assert.equal(changed, true);
-      full(s.arrivals[1].at - s.arrivals[0].at);
-    } finally { fs.renameSync = rename; }
+    } finally {
+      fs.renameSync = rename;
+      if (holder) {
+        if (holder.exitCode === null && holder.signalCode === null) holder.kill();
+        await exited;
+      }
+    }
   }
 });
 
@@ -271,7 +304,7 @@ test("visit: a cooldown or cancellation between robots and page still prevents s
   }
 });
 
-test("visit: a failed active lease cannot authorize a shared waiver", async () => {
+test("visit: a failed active lease refuses the request before a shared waiver", async () => {
   for (const failRobots of [false, true]) {
     const home = freshHome();
     const s = await start();
@@ -286,8 +319,8 @@ test("visit: a failed active lease cannot authorize a shared waiver", async () =
       return (open as any)(file, ...args);
     }) as typeof fs.openSync;
     try {
-      await read(s.url + "/page");
-      full(s.arrivals[1].at - s.arrivals[0].at);
+      await assert.rejects(read(s.url + "/page"), SpacingError);
+      assert.deepEqual(s.arrivals.map(h => h.path), failRobots ? [] : ["/robots.txt"], "no page is sent without the shared lease");
     } finally { fs.openSync = open; }
   }
 });
@@ -358,26 +391,28 @@ test("entry: parallel calls to a new site admit exactly one early page and no cr
   freshHome();
   let seen!: () => void;
   const robotsSeen = new Promise<void>(r => { seen = r; });
-  let finish!: () => void;
+  const held = heldResponse();
   const s = await start((req, res) => {
     if (req.url !== "/robots.txt") return PROBE_PATHS.includes(req.url!) ? text(res, "", 404) : html(res, ARTICLE);
-    finish = () => text(res, "User-agent: *\nAllow: /");
+    held.hold(() => text(res, "User-agent: *\nAllow: /"));
     seen();
   });
   const owner = engineRead(s.url + "/owner");
-  await robotsSeen;
-  let joined!: () => void;
-  const waiterJoined = new Promise<void>(r => { joined = r; });
-  // Signal only after run() has reached checkAllowed/getRobots. Unlike a sleep, this proves the
-  // second actual call is waiting on the owner's in-flight robots fetch before its response ends.
-  const waiter = guarded("read", s.url + "/waiter", { agent: "test" }, undefined, m => {
-    const pending = run("read", s.url + "/waiter", {}, m, "test");
-    joined();
-    return pending;
-  });
-  await waiterJoined;
-  finish();
-  const results = await Promise.all([owner, waiter]);
+  let results;
+  try {
+    await waitForEvent(robotsSeen, owner, "entry owner robots request", 60_000);
+    let joined!: () => void;
+    const waiterJoined = new Promise<void>(r => { joined = r; });
+    // run() has reached checkAllowed/getRobots when joined fires.
+    const waiter = guarded("read", s.url + "/waiter", { agent: "test" }, undefined, m => {
+      const pending = run("read", s.url + "/waiter", {}, m, "test");
+      joined();
+      return pending;
+    });
+    await waitForEvent(waiterJoined, waiter, "entry waiter joining robots request", 60_000);
+    held.release();
+    results = await Promise.all([owner, waiter]);
+  } finally { held.release(); }
   results.forEach(ok);
   await abandonBackground();
   assert.deepEqual(s.arrivals.map(h => h.path), ["/robots.txt", "/owner", "/waiter"]);

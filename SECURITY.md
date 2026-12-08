@@ -47,8 +47,10 @@ security problem. We answer within 5 working days.
   every redirect hop, door probe and rendered subrequest, and only ports 80, 443 and 8000 to 8999 are used unless you
   allow more.
 - **The site's rules win.** robots.txt, Crawl-delay, Retry-After and your own site settings (`never_visit`,
-  `hand_off`, `spacing_seconds`, `ports`) are obeyed on every request to a site Tiresias reads. Services you turn
-  on are called directly: the OpenTimestamps calendars (address, port and `never_visit` checks, no robots.txt) and
+  `hand_off`, `spacing_seconds`, `ports`) are obeyed on every request to a site Tiresias reads, with this limit:
+  a running copy keeps waits it learns when saving them fails. Other copies and later runs may miss an unsaved
+  wait and contact the site early, including after storage recovers. Unsaved waits are lost when that copy exits.
+  Services you turn on are called directly: the OpenTimestamps calendars (address, port and `never_visit` checks, no robots.txt) and
   Google Web Risk (not spaced).
 - **The meaning check sends page text only to the endpoint you set** (W-38, local model mode, off until you run
   `tiresias guard setup`). When it is on, the passages a local read is about to show go to your own embedding
@@ -58,8 +60,9 @@ security problem. We answer within 5 working days.
   the answer whole before using it, and connects to the address it checked. An address outside your network
   (anything but loopback, private, link local and the CGNAT range Tailscale uses) needs the typed confirmation
   `YES, SEND PAGE TEXT OUTSIDE MY NETWORK`, and plain http to one is refused. A key for the endpoint is read from
-  `TIRESIAS_GUARD_KEY` when the call is made and never stored, logged or shown. No tool can read, set, change or
-  trigger the check, and nothing from its libraries (texts, scores, collection names) reaches a reply.
+  `TIRESIAS_GUARD_KEY` when the call is made and never stored, logged or shown. No tool can read, set or change the
+  check, or start its setup or an import. A local read runs the check once you have set it up. Nothing from its
+  libraries (texts, scores, collection names) reaches a reply.
 - **Nothing is sent to Raibit or anyone else**, apart from the requests to the sites you read and the services you
   turn on (listed in the README under "Where things are stored").
 - **No form is sent without your permission slip** for that site (and that path, if you set one), so no money moves
@@ -169,7 +172,7 @@ security problem. We answer within 5 working days.
 
 ## If your key leaks
 
-Tiresias holds up to three secrets for you. If one gets out (copied to a synced folder, pasted somewhere, a server
+Tiresias holds up to three secrets for you, and reads a fourth from your environment if you set it. If one gets out (copied to a synced folder, pasted somewhere, a server
 holding a copy is broken into), here is what to do. Each step is free and takes a minute.
 
 - **The signing key** (`keys/ed25519.private.jwk`): whoever has it can sign requests as your copy of Tiresias. Run
@@ -188,6 +191,11 @@ holding a copy is broken into), here is what to do. Each step is free and takes 
 - **The Google Web Risk key** (`TIRESIAS_WEB_RISK_KEY`, or the line in `~/.config/tiresias/secrets.env`): whoever has
   it can spend your Google Cloud quota. Delete the key in the Google Cloud console (APIs and Services, Credentials),
   make a new one, and put it where the old one was. Tiresias reads it fresh, so nothing else changes.
+- **The meaning check's endpoint key** (`TIRESIAS_GUARD_KEY`, only if your embedding endpoint needs one): whoever has
+  it can use that endpoint as you. Tiresias never stores it; it reads the variable each time it calls. Revoke the key
+  where the endpoint issued it, make a new one, and set the variable again. A new command picks it up at once. A
+  `tiresias mcp` server that is already running keeps the old value: put the new key in the settings that start
+  the server and restart it.
 
 Rotations are written to history and shown in `tiresias log`.
 

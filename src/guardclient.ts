@@ -17,6 +17,7 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import { setTimeout as pause } from "node:timers/promises";
 import { isOwnerAddress } from "./guardnetwork.js";
 import type { GuardConfig } from "./config.js";
 
@@ -82,7 +83,7 @@ export async function classify(url: string, signal = new AbortController().signa
 }
 
 // The whole check for one address: may page text be sent there under this setting?
-export async function destination(cfg: Pick<GuardConfig, "url" | "allow_public">, signal: AbortSignal): Promise<{ address: string; family: number }> {
+export async function destination(cfg: Pick<GuardConfig, "url" | "allow_public">, signal: AbortSignal): Promise<{ address: string; family: number }[]> {
   const u = new URL(cfg.url);
   const addrs = await resolve(u.hostname, signal);
   const local = addrs.every((a) => isOwnerAddress(a.address));
@@ -90,7 +91,7 @@ export async function destination(cfg: Pick<GuardConfig, "url" | "allow_public">
     if (u.protocol !== "https:") throw new EmbedError("refused_http");
     if (cfg.allow_public !== true) throw new EmbedError("refused_public");
   }
-  return addrs[0];
+  return addrs;
 }
 
 export interface EmbedOptions {
@@ -122,7 +123,7 @@ export async function embed(cfg: Pick<GuardConfig, "url" | "model" | "allow_publ
   }
 }
 
-function post(u: URL, body: Buffer, to: { address: string; family: number }, signal: AbortSignal): Promise<Buffer> {
+function post(u: URL, body: Buffer, to: { address: string; family: number }[], signal: AbortSignal): Promise<Buffer> {
   return new Promise((resolveP, reject) => {
     const fail = (code: EmbedFailure, status?: number) => reject(new EmbedError(code, status));
     if (signal.aborted) return fail(signal.reason === "timeout" ? "timeout" : "cancelled");
@@ -132,8 +133,9 @@ function post(u: URL, body: Buffer, to: { address: string; family: number }, sig
     const mod = u.protocol === "https:" ? https : http;
     // The connection goes to the address checked above: a lookup that answers with it, never a second DNS query.
     const lookup = (_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) =>
-      o?.all ? cb(null, [{ address: to.address, family: to.family }]) : cb(null, to.address, to.family);
-    const req = mod.request(u, { method: "POST", headers, lookup: lookup as never, agent: false, signal }, (res) => {
+      o?.all ? cb(null, to) : cb(null, to[0].address, to[0].family);
+    const options: http.RequestOptions & { autoSelectFamily: boolean } = { method: "POST", headers, lookup: lookup as never, agent: false, autoSelectFamily: true, signal };
+    const req = mod.request(u, options, (res) => {
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400) {
         res.destroy();
@@ -221,12 +223,23 @@ export function parseVectors(raw: Buffer, count: number, dim?: number): Float32A
   return out;
 }
 
-// Several batches in order, within one deadline.
+// Setup/import only: retry a transient batch once, with a fresh timeout. Reads use embed() directly.
+export async function embedForBuild(cfg: Pick<GuardConfig, "url" | "model" | "allow_public">, inputs: string[], opts: EmbedOptions): Promise<Float32Array[]> {
+  try {
+    return await embed(cfg, inputs, opts);
+  } catch (e) {
+    if (!(e instanceof EmbedError) || (e.code !== "timeout" && e.code !== "network") || opts.signal?.aborted) throw e;
+    await pause(250, undefined, { signal: opts.signal });
+    return embed(cfg, inputs, opts);
+  }
+}
+
+// Setup/import batches in order, each with its own timeout and at most one transient retry.
 export async function embedAll(cfg: Pick<GuardConfig, "url" | "model" | "allow_public">, inputs: string[], opts: EmbedOptions & { batch?: number; progress?: (done: number) => void }): Promise<Float32Array[]> {
   const out: Float32Array[] = [];
   const size = Math.min(opts.batch ?? 32, MAX_BATCH);
   for (let i = 0; i < inputs.length; i += size) {
-    const v = await embed(cfg, inputs.slice(i, i + size), { ...opts, dim: opts.dim ?? (out[0]?.length) });
+    const v = await embedForBuild(cfg, inputs.slice(i, i + size), { ...opts, dim: opts.dim ?? (out[0]?.length) });
     out.push(...v);
     opts.progress?.(out.length);
   }

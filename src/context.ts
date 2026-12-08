@@ -8,6 +8,7 @@ export interface CallContext {
   configError?: unknown;
   config?: { raw: Record<string, unknown> | null; effective: Record<string, unknown> | null; record: { rec: import("./confirm.js").Rec; state: import("./confirm.js").RecordState } };
   signal?: AbortSignal; // MCP cancellation plus the call's overall deadline
+  cancellation?: AbortSignal; // caller cancellation or server shutdown, separate from the overall deadline
   private?: boolean; // W-14: the call keeps nothing (store writes refuse; see store.ts)
   robots?: Map<string, unknown>; // robots.txt kept for this call only, when the site said no-store
   // Created at the call boundary, so shallow context copies share both passes and first-hop claims.

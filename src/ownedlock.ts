@@ -44,7 +44,16 @@ export function takeLock(file: string, tryMs = TRY_MS): string | null {
     try {
       const fd = fs.openSync(l, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o600);
       try {
-        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token }));
+        const data = JSON.stringify({ pid: process.pid, token });
+        if (fs.writeSync(fd, data) !== Buffer.byteLength(data)) {
+          // An incomplete owner record cannot be released by token. Remove only the
+          // inode we just created, leaving any replacement at the name alone.
+          try {
+            const opened = fs.fstatSync(fd), named = fs.lstatSync(l);
+            if (opened.dev === named.dev && opened.ino === named.ino) fs.rmSync(l, { force: true });
+          } catch { /* taking the lock still failed */ }
+          throw new Error("Incomplete owned lock");
+        }
       } finally {
         fs.closeSync(fd);
       }

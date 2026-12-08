@@ -26,6 +26,7 @@ export interface CacheEntry extends Freshness {
   content_type: string;
   parsed: ParsedPage;
   shell?: true; // little HTML text with scripts: an unrendered read says it may need rendering
+  has_script?: true; // HTML had scripts; used only for the thin-read wording, never automatic rendering
   // W-02: what changed between the copy this one replaced and this one, worked out when a check
   // (or a read with changes) found the page changed. Kept with the page so later pages of a long
   // list can still be read. A v0.2 entry has none, and v0.2 ignores the field.

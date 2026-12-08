@@ -7,6 +7,7 @@ import { cooldownLeft } from "./cooldown.js";
 import { canonOrigin } from "./sitekey.js";
 import { FetchError, PaymentRequired, Refused, SafetyError, Walled } from "./errors.js";
 import { politeFetch } from "./fetcher.js";
+import { SpacingError } from "./hosts.js";
 import { getRobots } from "./rules.js";
 import { throwIfCancelled, type RawResponse } from "./safety.js";
 import { cachePath, isPrivate, readJson, writeJson } from "./store.js";
@@ -69,6 +70,7 @@ async function probe(url: string, maxBytes: number, ctl: AbortController, strict
     if (w) throw new Walled(w, res.url);
     return res.status === 200 ? res : null;
   } catch (e) {
+    if (e instanceof SpacingError) throw e;
     if (e instanceof Walled || e instanceof PaymentRequired) {
       ctl.abort(e); // cancel the probes still in flight
       throw e;
@@ -187,7 +189,7 @@ export async function probeOrigin(origin: string, opts: { sequential?: boolean }
   // v0.6: a probe refused because the site asked Tiresias to wait (Retry-After) learned nothing: the answers
   // are used for this call but not kept, so the next read asks again once the wait is over.
   throwIfCancelled(); // a cancelled job (or call) caches nothing (Codex round 1)
-  if (!anyNoStore && !isPrivate() && cooldownLeft(origin) === 0) writeJson(file, out);
+  if (!anyNoStore && !isPrivate() && cooldownLeft(origin) === 0) writeJson(file, out, false);
   return out;
 }
 

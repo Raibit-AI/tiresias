@@ -215,13 +215,29 @@ export function setCooldown(origin: string, status: number, header: string | nul
   origin = canonOrigin(origin);
   const seconds = cooldownSeconds(status, header);
   const until = Date.now() + seconds * 1000;
-  // Exact sources only: the fixed-size store may answer later than the truth (a collision), and taking that as
-  // "already written" would keep the line from other processes.
-  const known = Math.max(mem.get(origin) ?? 0, load().exact(origin));
   remember(origin, until); // this process honors it at once
-  // Only a later deadline is worth a line. Never shortens anything.
-  if (until > known && origin.length <= MAX_ORIGIN) appendLine(CUR, { v: 1, origin, until }); // shared, at the root only: private mode may write nothing else
-  for (const f of onCooldown) f(origin);
+  try {
+    // Only an exact saved deadline can suppress publication. Local memory may hold a failed
+    // append, and the fixed-size store may answer later because of a collision.
+    let known = 0;
+    try { known = load().exact(origin); } catch {
+      // Still attempt the append: a duplicate line is harmless, a missing wait is not.
+      known = -Infinity;
+    }
+    if (until > known && origin.length <= MAX_ORIGIN) {
+      try {
+        appendLine(CUR, { v: 1, origin, until }); // shared root, including private mode
+      } catch {
+        const at = new Date(Math.max(until, mem.get(origin) ?? 0, sketchGet(origin))).toISOString();
+        const file = path.join(rootDir(), CUR);
+        process.stderr.write(`Warning: Tiresias could not save the wait for ${origin} in ${JSON.stringify(file)}. Tiresias itself will keep waiting until ${at}. Other Tiresias processes and later runs may not know about this wait and could contact the site early. Pause other requests to ${origin} until ${at}.\n`);
+      }
+    }
+  } finally {
+    for (const f of onCooldown) f(origin);
+  }
+  // The response already arrived and its wait is known locally. A storage failure must not
+  // turn that into a read refusal claiming no request was sent, or hide it from queued callers.
   return seconds;
 }
 

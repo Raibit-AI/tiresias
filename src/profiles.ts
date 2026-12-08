@@ -13,7 +13,7 @@ import path from "node:path";
 import { parseSignatureAgent } from "./config.js";
 import { KEY_FILE, PREVIOUS_KEY_FILE } from "./keys.js";
 import {
-  DEFAULT_PROFILE, NOFOLLOW, NONBLOCK, PROFILE_RE, ProfileError, checkProfileName, checkSub, ensureRoot, profileDir, profilesRoot, readOwnedFile, readRoot, rootDir,
+  DEFAULT_PROFILE, NOFOLLOW, NONBLOCK, PROFILE_RE, ProfileError, syncDirectory, noteCreatedDirectory, checkProfileName, checkSub, ensureRoot, profileDir, profilesRoot, readOwnedFile, readRoot, rootDir,
 } from "./store.js";
 
 const META = "profile.json"; // { name, created_at }, written once at create
@@ -43,6 +43,7 @@ export function create(name: string, priv = false): { name: string; folder: stri
   if (!checkSub(parent)) {
     try {
       fs.mkdirSync(parent, { mode: 0o700 });
+      noteCreatedDirectory(parent);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; // made by another process first: recheck
     }
@@ -51,6 +52,7 @@ export function create(name: string, priv = false): { name: string; folder: stri
   const dir = profileDir(name);
   try {
     fs.mkdirSync(dir, { mode: 0o700 }); // exclusive: fails if anything is already there
+    noteCreatedDirectory(dir);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new ProfileError(`The profile "${name}" already exists.`);
     throw e;
@@ -60,9 +62,11 @@ export function create(name: string, priv = false): { name: string; folder: stri
   const fd = fs.openSync(path.join(dir, META), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW | NONBLOCK, 0o600);
   try {
     fs.writeSync(fd, JSON.stringify({ name, created_at }) + "\n");
+    fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
+  syncDirectory(dir);
   return { name, folder: dir, created_at, message: `Made the profile "${name}". Use it with --profile ${name} (or TIRESIAS_PROFILE=${name}). It has no signing key yet: tiresias keys init --profile ${name}.` };
 }
 
@@ -207,6 +211,9 @@ function finishLeftovers(): { finished: number; kept: string[] } {
         out.kept.push(d);
         continue;
       }
+      // A failed earlier rename sync must not let cleanup erase claims under a name that could
+      // reappear after power loss. The retirement is permission state, not just housekeeping.
+      syncDirectory(profilesRoot());
       deleteTree(d, { files: 0, folders: 0, bytes: 0, key: false }, null);
       out.finished++;
     } catch {
@@ -246,14 +253,30 @@ export function remove(name: string, o: { yes?: boolean; deleteKey?: boolean; pr
   fs.renameSync(dir, gone); // atomic: from here the profile does not exist for anyone
   // Put a refused profile back under its name, unless that name was taken meanwhile.
   const restore = (why: string): never => {
-    if (!fs.lstatSync(dir, { throwIfNoEntry: false })) {
-      fs.renameSync(gone, dir);
-      throw new ProfileError(`${why} Nothing was removed.`);
+    let restored = false, taken = false;
+    try {
+      taken = !!fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!taken) { fs.renameSync(gone, dir); restored = true; }
+    } catch {
+      // Keep the whole hidden folder and explain how to recover it below.
     }
+    if (restored) {
+      let syncNote = "";
+      try { syncDirectory(profilesRoot()); } catch {
+        syncNote = " The restoration sync failed too; the original name is back, but the disk could not confirm it was saved.";
+      }
+      throw new ProfileError(`${why} Nothing was removed.${syncNote}`);
+    }
+    const reason = taken ? `The name "${name}" was taken by a new folder while this ran` : "The original name could not be restored";
     throw new ProfileError(
-      `${why} Nothing was removed. The name "${name}" was taken by a new folder while this ran, so the profile was left, whole, in ${gone}. To get it back under another name, rename that folder to profiles/<new-name> (for example: mv "${gone}" "${path.join(profilesRoot(), name + "-restored")}"). "tiresias profile remove" never deletes a folder there that holds a signing key.`,
+      `${why} Nothing was removed. ${reason}, so the profile was left, whole, in ${gone}. To get it back under another name, rename that folder to profiles/<new-name> (for example: mv "${gone}" "${path.join(profilesRoot(), name + "-restored")}"). "tiresias profile remove" never deletes a folder there that holds a signing key.`,
     );
   };
+  try {
+    syncDirectory(profilesRoot()); // persist retirement before deleting any key or slip-use claim
+  } catch {
+    return restore("The profile retirement sync failed; the disk could not confirm the retirement was saved.");
+  }
   let second: Plan;
   try {
     second = plan(gone); // the renamed folder: nobody else reaches it by name

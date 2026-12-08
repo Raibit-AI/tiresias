@@ -369,10 +369,13 @@ test("W-08: calendars that fail never fail a read; a batch nobody accepted write
   assert.equal(run2.status, "ok", run2.message);
   assert.deepEqual(run2.profile_batch!.calendars.map((c) => c.reason ?? c.result), ["bad_answer", "pending"]);
   calB.mode = "ok";
-  const gets = calB.gets.length + calA.gets.length;
+  // Older batches may now retry listed calendars sharing one pending node. Observe only the
+  // new foreign batch's pending messages, so those legitimate retries cannot mask this check.
+  const foreign = JSON.parse(fs.readFileSync(path.join(home, "anchors", run2.profile_batch!.id + ".json"), "utf8"));
+  const foreignMessages = new Set(ots.attestations(ots.parse(Buffer.from(foreign.id, "hex"), Buffer.from(foreign.ots, "base64"))).map(a => a.msg.toString("hex")));
   const u = await anchor.upgrade();
   assert.ok(u.upgrade.not_listed >= 1);
-  assert.equal(calB.gets.length + calA.gets.length, gets, "the unlisted calendar was never asked (and no other was asked for it)");
+  assert.equal([...calB.gets, ...calA.gets].filter(msg => foreignMessages.has(msg)).length, 0, "the unlisted calendar was never asked (and no other was asked for it)");
   calA.mode = "ok";
   // The list: the owner's calendars, and the public calendars the default pools name (https, default port, no path).
   const mine = [calA.url];
@@ -660,7 +663,7 @@ test("8.3: upgrades keep the previous proof when merged nodes or the reserved pa
         count += length + 1;
       }
       const tip = [...ots.nodes(near)].find((n) => n.atts.length)!;
-      tip.atts = [ots.pendingAtt(cal.url)]; // an unanswered tip must still enforce the export limit
+      tip.atts.push(ots.pendingAtt(cal.url)); // a same-node Bitcoin report leaves this tip unanswered
       assert.equal([...ots.nodes(near)].length, 19_998);
       b.ots = ots.serialize(near).toString("base64");
       fs.writeFileSync(file, JSON.stringify(b));
@@ -1069,9 +1072,11 @@ test("D.1: upgrade cursors retain answered entries and count only requests that 
         return ots.serialize(s);
       });
       const file = path.join(dir, "anchors", b.id + ".json");
-      const before = fs.readFileSync(file);
       const entries = ots.attestations(ots.parse(Buffer.from(b.id, "hex"), Buffer.from(b.ots, "base64"))).filter((p) => p.att.kind === "pending");
       assert.equal(entries.length, 4);
+      b.calendar_answers = [{ uri: cal.url, message_hex: entries[0].msg.toString("hex") }];
+      fs.writeFileSync(file, JSON.stringify(b), { mode: 0o600 });
+      const before = fs.readFileSync(file);
       const partial = await anchor.upgrade({ upgradeRequests: 1 });
       assert.equal(partial.upgrade.requests_not_asked, 1);
       assert.equal(partial.upgrade.scan_incomplete, true);

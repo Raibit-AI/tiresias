@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Shared shapes. The envelope matches SPEC section 6.1.
 
-export const VERSION = "1.2.0"
+export const VERSION = "1.2.1"
 // Bump when the reader changes what it extracts, so older cached pages are re-read.
-export const PARSER_VERSION = 20; // 20: W-39 attribution survives structural scopes, JSON-LD, pre descendants and flattening. 19: v1.2 W-39 blocks a visitor wrote carry their level. 18: v1.2 the page root (<html>, <body>) is never boilerplate. 17: v1.1.1 whitespace-only form actions resolve against the base. 16: v1.1.0 form recognition (cached form listings carry not_allowed). 15: v1.0.1 reader fixes. 14: v0.9.1 sweep ("(JSON)" heading generated, list indentation capped at 8 levels, markdown code kept as preformatted, nesting past 256 flattened). 13: v0.9 labels Tiresias makes ("(top of page)", "(structured data)") are marked generated, never quoted. 12: v0.7 language (W-26). 11: v0.6 calendar events (ics.ts). 10: v0.5.1 JSON as line blocks, W-22 reader. 9: W-20 file kinds (scripts, CSV, calendars and contacts read as plain text; SVG; file flags)
+export const PARSER_VERSION = 23; // 23: the aimed-at-an-AI patterns ask for more evidence on code, JSON and configuration; thin-read script evidence comes from real script elements. 22: all links kept for paging up to the ceilings; llms.txt blocks retain bounded, scanned source addresses. 21: namespace credits no longer carry false role-line instruction flags. 20: W-39 attribution survives structural scopes, JSON-LD, pre descendants and flattening. 19: v1.2 W-39 blocks a visitor wrote carry their level. 18: v1.2 the page root (<html>, <body>) is never boilerplate. 17: v1.1.1 whitespace-only form actions resolve against the base. 16: v1.1.0 form recognition (cached form listings carry not_allowed). 15: v1.0.1 reader fixes. 14: v0.9.1 sweep ("(JSON)" heading generated, list indentation capped at 8 levels, markdown code kept as preformatted, nesting past 256 flattened). 13: v0.9 labels Tiresias makes ("(top of page)", "(structured data)") are marked generated, never quoted. 12: v0.7 language (W-26). 11: v0.6 calendar events (ics.ts). 10: v0.5.1 JSON as line blocks, W-22 reader. 9: W-20 file kinds (scripts, CSV, calendars and contacts read as plain text; SVG; file flags)
 export const MAX_URL = 2048; // longer URLs are omitted (and counted), never shortened;
 // The render guard's scan of a page's form actions (forms.ts for the HTML, renderactions.ts for the live page).
 export const MAX_FORM_ACTIONS = 1000;
@@ -152,6 +152,7 @@ export interface Envelope {
   // Never copied to a model reply; the full server never sets this.
   section_visitor?: [number, number, number?][];
   heading_visitor?: number; // Local shaping only: the section heading's own attribution
+  passage_text_visitor?: number[]; // Local shaping only: each question passage's text, without its heading
   receipts_in_log?: true; // v1.2: the caller asked for this read's receipts to stay out of the reply; every one is in the local log (counts.receipts)
   untrusted_content: Record<string, unknown> | null;
 }
@@ -224,7 +225,7 @@ export interface ParsedPage {
   structured_count: number;
   structured_types: string[];
   structured_skipped?: { invalid: number; too_large: number }; // JSON-LD blocks not kept, and why
-  links_omitted?: number; // links whose URL was over MAX_URL
+  links_omitted?: number; // link occurrences omitted for address length or kept-list count/byte ceilings
   text_omitted?: number; // characters of expanded JSON text cut at MAX_EXPANDED (exact, unless the next field is set)
   text_omitted_at_least?: true; // set when text_omitted is a lower bound (very deep JSON, or PDF pages never read)
   pdf_pages?: number; // PDFs: how many pages the document has

@@ -18,7 +18,7 @@ import { parseRender } from "./render.js";
 import { ConfigError } from "./errors.js";
 import * as history from "./history.js";
 import { candidates, DEFAULT_PORTS, MAX_CONFIRMED_SITES, MIN_SPACING_S, normalizeSite, parsePortList, parseSiteRule, parseSites } from "./sites.js";
-import { NOFOLLOW, NONBLOCK, home, homeDir, ownFile, randomTmp, readOwnedText } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, home, homeDir, ownFile, randomTmp, readOwnedText } from "./store.js";
 
 export const RECORD = "confirmations.json";
 export const NEVER_ASK = "YES, NEVER ASK AGAIN FOR RISKY SETTINGS";
@@ -214,8 +214,9 @@ export function loadRecord(): { rec: Rec; state: RecordState } {
   return rec ? { rec, state: "ok" } : { rec: defaultRecord(), state: "damaged" };
 }
 
-// Written only under the config lock (writeConfig's `after`), atomically, mode 0600, never through a link.
-function writeRecord(rec: Rec): void {
+// Written only under the config lock, atomically, mode 0600, never through a link.
+// A published record's sync error is deferred until config.json and history agree with it.
+function writeRecord(rec: Rec): ConfigError | undefined {
   const file = path.join(home(), RECORD);
   const tmp = randomTmp(file);
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW | NONBLOCK, 0o600);
@@ -236,6 +237,9 @@ function writeRecord(rec: Rec): void {
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     throw e;
+  }
+  try { syncDirectory(path.dirname(file)); } catch {
+    return new ConfigError("The change TOOK EFFECT, but the disk could not confirm it was saved. Do not repeat the change; check the disk before making further changes.");
   }
 }
 
@@ -473,6 +477,7 @@ export function confirmedWrite(
   opts: { confirm?: string; again: string; confirmOnly?: boolean },
 ): void {
   const risky = isRisky(target.name);
+  let syncError: ConfigError | undefined;
   let pending: { rec: Rec; state: RecordState; was: string; change?: Change; committed: boolean } | null = null;
   writeConfig(
     (o) => {
@@ -527,12 +532,13 @@ export function confirmedWrite(
     () => {
       commit(); // nothing to write in config.json: the record alone
       if (pending?.change) appendHistory(pending.change);
+      if (syncError) throw syncError;
     },
   );
   function commit(): void {
     if (!pending || pending.committed) return;
     pending.committed = true;
-    if (JSON.stringify(pending.rec) !== pending.was || pending.state !== "ok") writeRecord(pending.rec);
+    if (JSON.stringify(pending.rec) !== pending.was || pending.state !== "ok") syncError = writeRecord(pending.rec);
   }
 }
 
@@ -572,8 +578,9 @@ export function setAsking(on: boolean, confirm: string | undefined): { message: 
       rec.ask = on;
       const ch: Change = { at: new Date().toISOString(), setting: "confirmations", change: on ? "ask_again" : "never_ask", by: whoNow(), confirmed: "phrase" };
       noteChange(ch, rec);
-      writeRecord(rec);
+      const syncError = writeRecord(rec);
       appendHistory(ch);
+      if (syncError) throw syncError;
     },
   );
   const message = already
@@ -600,8 +607,8 @@ export function notice(now = Date.now(), includeGuard = true): string[] | undefi
       raw = null; // a bad config.json is reported by the calls that use it
     }
     const effective = clamp(raw, rec);
-    // Guard notices belong only to local replies while the check is set, so off restores their former output.
-    const showGuard = includeGuard && !!effective.obj?.guard;
+    // Local replies must also explain a guard held off pending confirmation; off stays quiet.
+    const showGuard = includeGuard && (!!effective.obj?.guard || effective.waiting.some(w => w.setting === "guard"));
     for (const w of effective.waiting.filter((w) => w.setting !== "guard" || showGuard))
       lines.push(`config.json loosens ${w.setting}${w.site ? ` for ${w.site}` : ""}, but that was not confirmed, so it is not in force. To confirm: ${w.command}`);
     for (const e of envNotices(rec, raw)) lines.push(e);

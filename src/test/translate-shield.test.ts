@@ -13,7 +13,7 @@ import type { Opts, Serve } from "../envelope.js";
 const home = freshHome();
 neverAsk(home);
 const tr = await import("../translate.js");
-const { env, guarded } = await import("../envelope.js");
+const { BUDGET, SECTION_OUTER_BYTES, env, guarded } = await import("../envelope.js");
 const { finishPage, addSaved } = await import("../pipeline.js");
 const { fileWarning } = await import("../filereply.js");
 const { parseHtml } = await import("../reader.js");
@@ -93,6 +93,45 @@ test("P.1: benign translations add no flags in either reply builder", async () =
     assert.deepEqual(e.flags, []);
     assert.deepEqual(details(e), []);
   }
+});
+
+test("question takes precedence over section when fitting a 61,000-character translation", async () => {
+  const output = "x".repeat(61_000);
+  useHook(output);
+  const original = entry();
+  const passages = await pageReply(original, { question: "presupuesto", section: 1, translate: "zz" });
+  assert.ok(uc(passages).passages.length > 0);
+  assert.equal(uc(passages).section, undefined);
+  assert.equal(passages.translation?.status, "ok");
+  assert.equal(uc(passages).translation.text, output);
+  assert.ok(jsonBytes(passages) > BUDGET.hardLimit - SECTION_OUTER_BYTES);
+  assert.ok(jsonBytes(passages) <= BUDGET.hardLimit);
+
+  const section = await pageReply(original, { section: 1, translate: "zz" });
+  assert.equal(uc(section).section.n, 1);
+  assert.equal(uc(section).passages, undefined);
+  assert.equal(section.translation?.status, "failed");
+  assert.equal(section.translation?.reason, "too_large");
+  assert.equal(uc(section).translation, undefined);
+  assert.ok(jsonBytes(section) <= BUDGET.hardLimit - SECTION_OUTER_BYTES);
+});
+
+test("section translations leave the outer allowance and retain findings when text cannot fit", async () => {
+  useHook(INJECTION + "x".repeat(8_000));
+  const original = entry();
+  original.parsed = parseHtml('<h1>Noticias</h1><p>Original'
+    + '<a href="/same"></a>'.repeat(13_000) + '</p>', URL);
+  const plain = await pageReply(original, { section: 1 });
+  assert.equal(uc(plain).section.pages, 1, "this unit fits with the allowance");
+  assert.ok(jsonBytes(plain) < BUDGET.hardLimit - SECTION_OUTER_BYTES);
+  const translated = await pageReply(original, { section: 1, translate: "zz" });
+  assert.equal(uc(translated).section.pages, 1);
+  assert.deepEqual(uc(translated).section, uc(plain).section);
+  assert.deepEqual(uc(translated).receipts, uc(plain).receipts);
+  assert.equal(translated.translation?.status, "failed");
+  assert.equal(translated.translation?.reason, "too_large");
+  assert.equal(uc(translated).translation, undefined);
+  flagged(translated, true);
 });
 
 test("P.1: translated injections are flagged, contained, and absent from persistent views", async () => {

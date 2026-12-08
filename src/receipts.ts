@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // N-03: receipts. Every quote an agent gets back is also written to a local
 // log, so a human can later check exactly what was read, where, and when.
-import { appendLine, listLogs, pageLog, parseSince, utcDay, type LogPage, type LogScan } from "./store.js";
+import { appendLine, appendLines, listLogs, pageLog, parseSince, utcDay, type LogPage, type LogScan } from "./store.js";
 import type { Receipt } from "./types.js";
 import { receiptFingerprint } from "./saved.js";
 
@@ -29,11 +29,12 @@ export function record(receipts: Receipt[]): number {
   const now = Date.now();
   const recorded_at = new Date(now).toISOString();
   let cut = 0;
-  for (const r of receipts) {
+  const rows = receipts.map(r => {
     const row = bound<Receipt & { v: number; kind: "quote"; recorded_at: string; cut?: true }>({ v: RECORD_VERSION, kind: "quote", ...r, recorded_at });
     if (row.cut) cut++;
-    appendLine(`receipts/${utcDay(now)}.jsonl`, row);
-  }
+    return row;
+  });
+  if (rows.length) appendLines(`receipts/${utcDay(now)}.jsonl`, rows, true);
   return cut;
 }
 
@@ -113,7 +114,7 @@ export function recordSent(r: Omit<SentRecord, "v" | "kind" | "sent" | "recorded
     size += x.length + 3;
   }
   if (cut) row.cut = true;
-  appendLine(`receipts/${utcDay()}.jsonl`, row);
+  appendLine(`receipts/${utcDay()}.jsonl`, row, true);
 }
 
 // W-20: the record of a file Tiresias flagged instead of reading: where, what kind, how big, its
@@ -149,5 +150,5 @@ export function recordFile(r: Omit<FileRecord, "v" | "kind" | "file" | "recorded
     agent: c(r.agent, 200), ...(r.source ? { source: r.source } : {}), recorded_at: new Date().toISOString(),
   };
   if (cut) row.cut = true;
-  appendLine(`receipts/${utcDay()}.jsonl`, row);
+  appendLine(`receipts/${utcDay()}.jsonl`, row, true);
 }

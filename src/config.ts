@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isOwnerAddress } from "./guardnetwork.js";
 import { releaseLock, stillOwned, takeLock } from "./ownedlock.js";
-import { NOFOLLOW, NONBLOCK, home, ownFile, randomTmp, readOwnedText } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, home, ownFile, randomTmp, readOwnedText } from "./store.js";
 // W-32 (v0.9): readers of a risky setting use the value in force (an unconfirmed loosening is held back).
 import { clamp, inForceConfig, loadRecord } from "./confirm.js";
 import { callContext, type CallContext } from "./context.js";
@@ -399,7 +399,11 @@ export function writeConfig(change: (o: Record<string, unknown>) => void | boole
       fs.rmSync(tmp, { force: true });
       throw e;
     }
+    // The rename committed the value: finish related records before reporting a sync failure.
+    let syncFailed = false;
+    try { syncDirectory(path.dirname(file)); } catch { syncFailed = true; }
     after?.(obj);
+    if (syncFailed) throw new ConfigError("The change TOOK EFFECT, but the disk could not confirm it was saved. Do not repeat the change; check the disk before making further changes.");
     return obj;
   } finally {
     releaseLock(file, token);

@@ -146,8 +146,8 @@ export async function translateReply(e: Envelope, wanted: string): Promise<void>
 }
 
 // Saving adds metadata after the hook; check again once that metadata is in place too.
-export function fitTranslation(e: Envelope): void {
-  if (e.translation?.status !== "ok" || jsonBytes(e) <= HARD_LIMIT) return;
+export function fitTranslation(e: Envelope, limit = HARD_LIMIT): void {
+  if (e.translation?.status !== "ok" || jsonBytes(e) <= limit) return;
   const uc = e.untrusted_content as Record<string, unknown> | null;
   if (uc) {
     delete uc.translation;

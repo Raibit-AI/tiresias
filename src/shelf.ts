@@ -11,7 +11,7 @@
 // are returned only inside untrusted_content.
 import fs from "node:fs";
 import path from "node:path";
-import { NOFOLLOW, NONBLOCK, appendLine, isPrivate, ownFile, parseSince, subDir, utcDay } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, appendLine, isPrivate, ownFile, parseSince, subDir, utcDay } from "./store.js";
 import { acquire, held, release } from "./browselock.js";
 import { NOTICE, type FileWarning } from "./types.js";
 import type { FileFacts } from "./safety.js";
@@ -104,7 +104,7 @@ export function record(w: { url: string; finalUrl: string; fw: FileWarning; f: F
       mark();
       return false;
     }
-    appendLine(`${SHELF_DIR}/${day}.jsonl`, row);
+    appendLine(`${SHELF_DIR}/${day}.jsonl`, row, true);
     return true;
   } catch (e) {
     mark();
@@ -115,7 +115,9 @@ export function record(w: { url: string; finalUrl: string; fw: FileWarning; f: F
 }
 function markIncomplete(f: string): void {
   try {
-    fs.closeSync(fs.openSync(f, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o600));
+    const fd = fs.openSync(f, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | NOFOLLOW, 0o600);
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    syncDirectory(path.dirname(f));
   } catch {
     // already marked (or cannot be marked: the warning itself still says shelf: "not_recorded")
   }

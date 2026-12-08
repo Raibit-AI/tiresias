@@ -15,7 +15,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { buildContent, paginate, recordReceipts, stampLanguage } from "./pipeline.js";
+import { buildContent, paginate, recordReceipts, sectionEnv, stampLanguage } from "./pipeline.js";
 import { env, errorEnv } from "./envelope.js";
 import type { CacheEntry } from "./pagecache.js";
 import { cachePath, isPrivate, readJson, readOwnedFile, rmRegular, subDir, writeJson } from "./store.js";
@@ -202,7 +202,7 @@ export class DiskTabs implements TabStore {
     const d = subDir(TABS_DIR, true)!; // refuses in private mode before anything is made (store.ts)
     // Inside a transaction the lock must still be ours right before the write (Codex browse round 3).
     if (this.owned && !held(this.owned)) throw new Error(BUSY);
-    writeJson(path.join(d, CLI_FILE), { ...s, rev: s.rev + 1 });
+    writeJson(path.join(d, CLI_FILE), { ...s, rev: s.rev + 1 }, false);
   }
   // Codex browse round 1: an exclusive lock file next to the session file (lockfile.ts) around the whole
   // load-change-save, so concurrent CLI commands never give one number to two pages. A lock that cannot be
@@ -411,7 +411,7 @@ async function buildTab(t: Tab, view: { position?: number; stack: number; tabs: 
     e.tab = top(copy, age);
     return { e, receipts: [] };
   }
-  const e: TabEnvelope = env("", "ok", {
+  const e: TabEnvelope = sectionEnv("", "ok", {
     door: entry.door, door_detail: entry.door_detail, fetched_at: entry.fetched_at, flags: entry.parsed.flags, flags_dropped: entry.parsed.flags_dropped,
     message: when + other, uc: { ...tabUc(t), ...c.uc, ...cacheUc }, receipts: c.receipts,
   });

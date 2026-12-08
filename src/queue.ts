@@ -24,15 +24,17 @@ const nextOk = new Map<string, number>();
 // v0.6 (Codex round 10): the largest spacing a site asked for lately (a request's own, or a Crawl-delay learned
 // from robots.txt), so a held turn that completes late moves the clocks on by the FULL delay from completion.
 const delayOf = new Map<string, number>();
+const MAX_DATE_MS = 8_640_000_000_000_000;
 const noteDelayMs = (origin: string, ms: number) => {
   delayOf.set(origin, Math.max(delayOf.get(origin) ?? 0, ms));
   if (delayOf.size > MAX_HOSTS) for (const k of delayOf.keys()) if (!lastHit.has(k)) delayOf.delete(k);
 };
 export function noteDelay(origin: string, seconds: number): void {
-  if (seconds <= 0) return;
+  if (!(seconds > 0)) return;
   origin = canonOrigin(origin);
-  noteDelayMs(origin, seconds * 1000);
-  const until = (lastHit.get(origin) ?? Date.now()) + seconds * 1000;
+  const ms = Math.min(seconds * 1000, MAX_DATE_MS);
+  noteDelayMs(origin, ms);
+  const until = Math.min((lastHit.get(origin) ?? Date.now()) + ms, MAX_DATE_MS);
   nextOk.set(origin, Math.max(nextOk.get(origin) ?? 0, until));
   extendNext(origin, until); // other processes too (round 84)
 }
@@ -112,21 +114,28 @@ export async function throttle(origin: string, delay: number, outer: AbortSignal
     // v0.6 (Codex round 9): a held turn ends when the answer has been read. The site's clocks are moved on from
     // THAT moment (conservative: spacing counts from completion, not from the start), before the lease is given
     // back, so time spent signing, resolving and connecting never eats the next request's spacing.
-    if (hold && admittedMs > 0) {
-      const t = Date.now();
-      const d = Math.max(admittedMs, delayOf.get(origin) ?? 0); // a Crawl-delay learned meanwhile counts too
-      lastHit.set(origin, t);
-      nextOk.set(origin, Math.max(nextOk.get(origin) ?? 0, t + d)); // this process's clock (private calls too)
-      const shared = noteCompletion(origin, t, t + d); // other processes too
-      if (visit?.requests === 1 && (!sharesSpacing() || activeHeld)) visit.pass = { origin, last: t, next: nextOk.get(origin)!, shared };
+    try {
+      if (hold && admittedMs > 0) {
+        const t = Date.now();
+        const d = Math.max(admittedMs, delayOf.get(origin) ?? 0); // a Crawl-delay learned meanwhile counts too
+        const until = Math.min(t + d, MAX_DATE_MS); // a learned wait must stay representable at completion too
+        lastHit.set(origin, t);
+        nextOk.set(origin, Math.max(nextOk.get(origin) ?? 0, until)); // this process's clock (private calls too)
+        const shared = noteCompletion(origin, t, until).stamp; // other processes too
+        if (visit?.requests === 1 && (!sharesSpacing() || activeHeld)) visit.pass = { origin, last: t, next: nextOk.get(origin)!, shared };
+      }
+    } finally {
+      try {
+        activeRelease();
+      } finally {
+        release();
+        // Forget the site's queue only once this tail has really settled (every turn before it done), and only
+        // if nobody queued behind it (Codex round 78: a cancelled waiter deleted a queue still in use).
+        void tail.then(() => {
+          if (chains.get(origin) === tail) chains.delete(origin);
+        });
+      }
     }
-    activeRelease();
-    release();
-    // Forget the site's queue only once this tail has really settled (every turn before it done), and only
-    // if nobody queued behind it (Codex round 78: a cancelled waiter deleted a queue still in use).
-    void tail.then(() => {
-      if (chains.get(origin) === tail) chains.delete(origin);
-    });
   };
   let ok = false;
   try {

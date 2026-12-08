@@ -9,7 +9,7 @@ import path from "node:path";
 import { verifierFromJWK } from "web-bot-auth/crypto";
 import { SigningError, SlipError } from "./errors.js";
 import { releaseLock, takeLock } from "./savedlock.js";
-import { NOFOLLOW, NONBLOCK, homeDir, isPrivate, ownFile, randomTmp, rmRegular, subDir } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, homeDir, isPrivate, ownFile, randomTmp, rmRegular, subDir } from "./store.js";
 
 export const KEY_FILE = "ed25519.private.jwk";
 
@@ -371,6 +371,7 @@ function initLocked(d: string, force: boolean): { jwk: { x: string }; file: stri
   // v1.1: a fresh start leaves no earlier key in the directory (a rotation's previous key goes too).
   rmRegular(path.join(d, PREVIOUS_KEY_FILE));
   sweepPreviousTmp(d);
+  syncDirectory(d);
   return { jwk, file, replaced: exists };
 }
 
@@ -413,6 +414,7 @@ function writeSecret(file: string, body: Buffer, how: "replace" | "exclusive"): 
     }
     if (how === "replace") fs.renameSync(tmp, file);
     else fs.linkSync(tmp, file);
+    syncDirectory(path.dirname(file));
   } finally {
     fs.rmSync(tmp, { force: true });
   }
@@ -575,7 +577,9 @@ async function rotateLocked(d: string, days: number, now: number): Promise<Rotat
     if (!again || again.x !== cur.x) throw new Error("The signing key changed while rotating (another rotate or keys init ran). Nothing was replaced. Run `tiresias keys show` and try again.");
     writeSecret(file, fresh.body, "replace");
   } catch (e) {
-    if (kept) rmRegular(prevFile);
+    // A rename may have succeeded before its directory sync failed. In that case the previous
+    // key is still needed; only undo it while the current key is certainly the original one.
+    if (kept && readPrivateJwk()?.x === cur.x) rmRegular(prevFile);
     throw e;
   }
   const info = await publicInfo(fresh.jwk, until ? cur : null);
@@ -595,7 +599,10 @@ export async function finishRotation(): Promise<{ finished: boolean; previous_ke
 async function finishLocked(d: string): Promise<{ finished: boolean; previous_keyid?: string }> {
   const file = path.join(d, PREVIOUS_KEY_FILE);
   sweepPreviousTmp(d); // a copy left by a rotation cut short goes too (Codex K.2)
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return { finished: false };
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+    syncDirectory(d); // a previous finish may have removed it but failed its directory sync
+    return { finished: false };
+  }
   let keyid: string | undefined;
   try {
     const s = inspectKeyFile(PREVIOUS_KEY_FILE, PREVIOUS);
@@ -605,6 +612,7 @@ async function finishLocked(d: string): Promise<{ finished: boolean; previous_ke
   }
   rmRegular(file);
   if (fs.lstatSync(file, { throwIfNoEntry: false })) throw new Error(`${file} is not a plain file, so it was not removed. Look at it yourself.`);
+  syncDirectory(d);
   return { finished: true, ...(keyid ? { previous_keyid: keyid } : {}) };
 }
 
@@ -636,7 +644,7 @@ export function readSlipKey(): SlipKeys | null {
 // The slip key, made now if there is none. Never replaces an existing key.
 export function ensureSlipKey(): SlipKeys {
   const have = readSlipKey();
-  if (have) return have;
+  if (have) return have; // read only: existing names have the same accepted risk as openAppend
   const why = syncedFolderReason();
   if (why) throw new SlipError(why.replace("your private signing key", "your private keys"));
   const d = keysDir(true)!;
@@ -662,6 +670,7 @@ export function ensureSlipKey(): SlipKeys {
   } finally {
     fs.rmSync(tmp, { force: true });
   }
+  syncDirectory(d);
   const k = readSlipKey();
   if (!k) throw new SlipError("The slip key could not be made.");
   return k;

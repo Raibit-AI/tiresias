@@ -9,7 +9,7 @@ import { loadChoice, loadLimits } from "./config.js";
 import { clearStore } from "./cleanup.js";
 import * as engine from "./engine.js";
 import { serveStdio } from "./mcp.js";
-import { assertProfile, profileName, selectProfile, stampProfile } from "./store.js";
+import { assertProfile, profileName, selectProfile, stampProfile, syncDirectory } from "./store.js";
 import { BROWSE_HELP, BROWSE_TAKES, noteCliRead, runBrowseCommand } from "./browsecli.js";
 import { VERSION, type Envelope } from "./types.js";
 import { notice, startupNotice } from "./confirm.js";
@@ -805,8 +805,14 @@ async function main(): Promise<number> {
         for (const [name, content] of Object.entries(files)) {
           const target = pathm.join(folder, name);
           const tmp = `${target}.${process.pid}.tmp`;
-          fsm.writeFileSync(tmp, content, { flag: "wx", mode: 0o644 });
-          fsm.renameSync(tmp, target);
+          const fd = fsm.openSync(tmp, "wx", 0o644);
+          try {
+            try { fsm.writeFileSync(fd, content); fsm.fsyncSync(fd); } finally { fsm.closeSync(fd); }
+            fsm.renameSync(tmp, target);
+            syncDirectory(folder);
+          } finally {
+            fsm.rmSync(tmp, { force: true });
+          }
         }
         print(json({ host: r.host, serve_at: `https://${r.host}${r.path}`, files: Object.keys(files).map((n) => pathm.join(folder, n)), expires_at: r.expires_at, reminder }));
       } else print(json({ host: r.host, serve_at: `https://${r.host}${r.path}`, created_at: r.created_at, expires_at: r.expires_at, body: JSON.parse(r.body), headers: r.headers, reminder }));

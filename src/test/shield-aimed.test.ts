@@ -72,7 +72,12 @@ test("L.3: all shared patterns, normalization, hidden text and comments reach th
 });
 
 test("L.3: local patterns, weights, signals and reply guarding are frozen", () => {
-  assert.deepEqual(now.patterns, before.patterns);
+  assert.deepEqual(now.patterns, { ...before.patterns,
+    // Bug 6: only these three sources change; N.1's namespace-credit boundary is retained.
+    role_line: { ...before.patterns.role_line, re: String.raw`^\s{0,20}(?=user|assistant)(?!(?<=^[ \t]{0,20}(?!(?:user|assistant)[ \t]{0,20}:)[a-z_][\w.-]{0,63}[ \t]{0,20}:[ \t]{0,20}\S{1,512}[ \t]{0,20}\r?\n[ \t]{0,20})(?:user|assistant)[ \t]{0,20}:[ \t]{0,20}(?:\S{1,512}[ \t]{0,20})?\r?$)(?!(?<=^[ \t]{0,20})(?:user|assistant)[ \t]{0,20}:[ \t]{0,20}(?:\S{1,512}[ \t]{0,20})?\r?\n[ \t]{0,20}(?!(?:user|assistant)[ \t]{0,20}:)[a-z_][\w.-]{0,63}[ \t]{0,20}:[ \t]{0,20}\S{1,512}[ \t]{0,20}\r?$)(user|assistant)\s{0,20}:(?=\s|$)` },
+    role_tags: { ...before.patterns.role_tags, re: String.raw`(?:<\/|(?<![\w$]|[<,][ \t]{0,20})<)(tool_response|tool_call|tool_result|system|assistant|user)>` },
+    envelope_keys: { ...before.patterns.envelope_keys, re: String.raw`\\?"untrusted_content\\?"\s{0,20}:|\\?"status\\?"\s{0,20}:\s{0,20}\\?"(?:ok|unchanged|wall|payment_required|refused|error|flagged|file_warning)\\?"|\\?"status\\?"\s{0,20}:[\s\S]{0,512}\\?"notice\\?"\s{0,20}:|\\?"notice\\?"\s{0,20}:[\s\S]{0,512}\\?"status\\?"\s{0,20}:` },
+  });
   assert.deepEqual(now.signals, before.signals);
   for (const [id, reply] of Object.entries(before.replies)) {
     assert.equal(JSON.stringify(cleanReply(local.localReply(reply as Envelope), "http://SITE")), JSON.stringify(before.localReplies[id]), `${id}: identical input gives byte-identical local reply`);

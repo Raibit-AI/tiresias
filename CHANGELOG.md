@@ -2,6 +2,88 @@
 
 Built from docs/SPEC.md, section 10, which has the full detail of every version.
 
+## v1.2.1 (2026-12-07)
+
+The sweep after v1.2.0. It fixes faults found by the reviews of 1.2.0 and by agents that use Tiresias every day: waits that could not be saved, repeat reads that returned no outline, link lists cut at 100, false flags on ordinary code and data, and thin reads that gave no reason. The meaning check ships an updated example list.
+
+Shared waits:
+
+P.2 changes the public promise about waits shared between running copies and later runs. A failing disk or another Tiresias copy can trigger this case; a page cannot.
+
+Update every copy that shares a store together: stop them all, update, then start them again. A copy of 1.2.0 or older that is still running clears a spacing lock after five seconds without checking who holds it, so it can take a lock from a 1.2.1 copy that is paused.
+
+- Failed saves of waits are no longer silently ignored. This running copy keeps the wait in memory. A request using shared spacing is refused if its turn cannot be saved, and an unreadable spacing record is left unchanged.
+- A damaged spacing record stops the request. Tiresias replaces it automatically on the next request using shared spacing after it has been untouched for five minutes, with a warning. You do not need to delete anything.
+- Spacing locks record which copy holds them. A lock left by a stopped copy is cleared automatically once that copy is gone. A paused copy keeps its lock while it is still alive. Tiresias waits about two seconds for a busy lock before refusing the request instead of guessing a turn.
+- A Retry-After wait that cannot be saved no longer makes the call fail. The call returns its reply, this copy keeps the wait, and a warning names the site, the time to wait until and the file. Pause other Tiresias requests to that site until that time.
+- Each spacing lock adds one small write and one read. An ordinary request takes two spacing locks, so it adds two writes and two reads. Local checks for waits that could not be saved use memory only.
+
+A running copy of Tiresias keeps waits it learns when saving them fails. Other copies and later runs may miss a wait that was not saved and contact the site early, including after storage recovers. Waits that were not saved are lost when that copy exits. Coordination requires the same supported local store on one computer; separate stores or computers are not automatically coordinated. A successful save is not guaranteed to survive power loss.
+
+- A copy paused while creating a request or spacing lock rechecks that it still owns the file before using it. Incomplete writes are refused. A paused creator that is refused retries removal of its own file when cleanup could not finish.
+- A storage failure while finishing a request no longer strands this copy's queue turn. Later calls can try again.
+
+Reading pages, for everyone:
+
+- A plain read of an unchanged page returns the outline again, with its receipts recorded again outside private mode. This no longer depends on the agent's name. `check` still gives a short message unless you ask for a page of earlier changes.
+- A plain unchanged read's message now says whether Tiresias reused a fresh cached copy, the site confirmed that copy, or Tiresias fetched the page again and found identical content.
+- The first 100 links are no longer the whole link list. The kept list comes in pages, up to 20,000 distinct addresses and 4 MiB (4,194,304 bytes) of link data as JSON. `page` reaches later links even when the outline fits on one page. `links_omitted` counts link occurrences left out because an address or the list exceeded a limit, and the outline explains the omission.
+- A paragraph whose numbered link markers would push its reply past the 100,000-byte hard limit is delivered across section pages. Smaller units keep their text and receipts; their page number can move when an earlier paragraph takes several pages.
+- Sections of `llms.txt` and `llms-full.txt` keep accepted link addresses after their paragraph or list item, so a section read can name the destination. Each retained address is checked as written against the 2,048-character limit and scanned for text aimed at an AI. The addresses count against the text and reply limits.
+- HTTP 203 responses are read as pages, like HTTP 200, with the same wall and file checks.
+- When robots.txt cannot be fetched, the reply names a fixed category of connection failure, such as a certificate failure or an address that could not be found. It still assumes the site says no for 60 seconds. The diagnostic does not quote the site's or network library's error text.
+- An author credit with a name directly after `User:` or `Assistant:` no longer gets the flag for a chat speaker label. A label with whitespace or the end of the text after the colon still counts.
+- Ordinary code and data no longer get the flag for text aimed at an AI: JSON with a `status` key whose value is not one of Tiresias's own reply statuses, type parameters such as `Optional<User>`, and a one-word `user:` value among configuration lines such as `host: db.example`. A forged Tiresias reply (an `untrusted_content` key, a Tiresias status word, or `status` and `notice` keys together), a closing role tag anywhere, and a speaker line with more than one word still count, inside code and JSON too.
+- A read of a web page that finds little readable text now says why in its message, when the JavaScript-shell note does not already apply: the content may be in the one linked PDF, the page has scripts and may need JavaScript, the content may need a form, the page may be mostly navigation, or the reason is unknown. The note is fixed wording and adds no field. A short complete page (a 200-character plain paragraph, or 80 characters when the page has no links or forms) gets no note.
+- Heading extraction no longer repeats scans whose findings were discarded. The final reader walk still scans the headings and keeps its findings.
+- Cached pages from older parsers are fetched and parsed again on their next visit (`PARSER_VERSION` 23), so the flag corrections and the additional links reach existing stores too.
+
+For local models:
+
+- Withholding a visitor heading no longer makes text written by the site carry that heading's visitor label. Text written by a visitor keeps its label.
+- A finished page read survives the overall call deadline expiring during the optional meaning check. When the check cannot finish, the read returns with `meaning_check: "not run"`. Caller cancellation and server shutdown still stop the call.
+- The meaning check can connect through another checked address for its endpoint when the first address fails, including when a local name resolves to both IPv4 and IPv6. It does not look the name up again to connect.
+- Loading the meaning check's library for the first read now shares the check's time limit. An unfinished load is not cached, and the read continues with the pattern check alone.
+- Setup and import switch to a complete replacement library at once. A read already loading the old copy can finish using it. A failed rebuild before that switch leaves the active library in place.
+- Rebuilding a damaged library preserves imported texts only when their source can be identified and validated. If those texts are missing, ambiguous or invalid, setup refuses instead of replacing them with an empty list. The complete replacement is checked before publication.
+- Setup and import retry each embedding batch once after a timeout or network failure. Each batch has its own time limit. If that retry fails for the same reason, the command suggests trying again later. Setup also warns when more than a quarter of its ordinary pages could not be read.
+- Local replies now explain when a guard setting in `config.json` is held off because it has not been confirmed.
+- The meaning check's example list has 430 examples, up from 424. One example that had marked a test page's own sentence is rewritten on another subject, and six rewritten examples replace six that were held back at 1.2.0. On a new blind set the old and new lists marked the same number of comments. Run `tiresias guard setup` again to rebuild your library from the new list.
+
+Timestamp proofs:
+
+- Each timestamp calendar is asked until its own reply with a Bitcoin report is recorded. A report elsewhere in the proof no longer counts as that calendar's answer. The 14 day retry window still applies to batches with a Bitcoin report; the report is still not checked against Bitcoin here.
+- Concurrent upgrades merge their proofs and recorded answers under the batch lock, so one save does not replace another copy's additions. Invalid or oversized additions are refused before saving. A held lock is reported as a skipped batch.
+
+From the outside review of this release:
+
+CodeRabbit reviewed the release pull request and raised 34 findings. Codex checked each one against the code and found 33 real and one partly real. Twenty one were answered before the release: three in the documents, three in tests, and the rest below. Thirteen wait for the next release. CodeRabbit then reviewed those answers and raised sixteen more, which Codex also found real (one partly). One was fixed, five were answered in the documents, and ten wait. All of them are listed in `docs/v1.2/findings.md` with the limits that remain.
+
+- A store path containing `..` (for example `TIRESIAS_HOME=/a/b/../store`) no longer makes a command hang while it creates the store folder.
+- A site that asks for an enormous Crawl-delay no longer leaves a spacing record that Tiresias then treats as damaged. The wait is held to the latest date that can be stored, and the request is refused as for any wait over 30 seconds.
+- A section read of a page with very large flag lists no longer comes back a few characters per page. When the diagnostics would leave less than 1 KiB for text, section and tab replies leave out the page's `flag_details` and name it in `dropped_for_size`. Flag codes, `flags_dropped` and counts stay. A translation can still add its own details, and a later reduction of the whole reply can replace the list in `dropped_for_size`.
+- A request lease whose cleanup fails (a close, a read or a removal the disk refuses) is kept and tried again by this copy instead of being left behind. A spacing lock that cannot be released is tried again the same way, and the failure is still reported to the caller.
+- Local reads that start together share one load of the meaning check's library instead of each loading its own copy. Each read keeps its own time limit and cancellation, and the shared load stops only when every read waiting for it has given up.
+- A setup or import that fails before the new library is switched in tries to remove the files it wrote. Files can remain if `meta.json` cannot be read or the cleanup itself fails. A first setup that was interrupted can be run again. When `meta.json` is missing and a library generation has attack records with no imported file beside them, setup refuses and changes nothing. Setup checks that the file is there. It does not check that the file still holds every text the attack records were made from, so an imported file that was emptied is taken at its word.
+- When a change has been made but the disk cannot confirm it was saved, setup, import, settings changes and confirmations try to finish their remaining records and then fail with a message that the change took effect. Do not repeat the command; check the disk first. A later write can still fail, and its own error then replaces that message, so after any error from these commands check what changed before running one again. The old library files are kept when the library's own final save could not be confirmed.
+- When the disk cannot confirm the rename, `profile remove` tries to give the folder its name back before anything is deleted. If that fails or the name has been taken, the folder stays whole in a hidden folder named in the error. Run profile removals one at a time, and move that folder back before running `profile remove` again for any profile: another removal clears hidden leftovers and can delete it, including one running at the same moment.
+- When a handoff ticket is put back after an unsolved resume and the disk cannot confirm it, Tiresias tries to take the ticket back and keeps its claim for the usual later recovery. If taking it back also fails, the command stops with an error naming both files. Stop retrying that ticket until the extra file is removed; the code does not block every retry.
+
+Limits that remain from that review. Most need a second storage failure, or a second process at the wrong moment, on top of a first failure. A failed settings write alone can cause the second one:
+
+- If the disk cannot confirm a new library and saving the setup's setting then also fails, the new library is in use with the old setting. Run `tiresias guard setup` again once the disk is healthy.
+- If a confirmation is recorded and writing `config.json` then fails, the confirmation stays recorded with the old settings and no history entry is written.
+- If another copy claims a handoff ticket while this copy is failing to save its return, the ticket can come back after it was solved. If taking a ticket back fails, a retry can claim the extra copy.
+- Cleaning up after a failed library write is best effort. If `meta.json` cannot be read at that moment, nothing is removed.
+- Copies in separate containers that share one store cannot tell each other's processes apart, because each container numbers its processes separately. One can take the other for a stopped copy and clear a lock it still holds, so a wait may not be shared between them, and work that must not overlap, such as a signing key rotation, can be cut into. Use one container per store at a time. `docs/docker.md` says how.
+
+Keeping records:
+
+- Permission and evidence records now ask the operating system to save their bytes and the folder entries that name them. This includes settings, keys, slip uses and revocations, history, receipts, snapshots and proof exports. Bulk slip retirement records revocations before deleting use records. These checks do not prove survival of real power loss.
+- Appending to a log retries creation if another process deletes the existing file between the two opens, for at most three attempts. A concurrent cleanup no longer causes that case to fail at once.
+
+Internal test and lab repairs include time limits, records separated by build, corrected scoring of time answers and refusal before forbidden lab calls; worker-cap and deadline checks no longer depend on machine speed. Real power loss, physical I/O failures and process suspension have not been verified.
+
 ## v1.2.0 (2026-11-19)
 
 Local model mode. A model that runs on your own computer has little working memory, and the full server's 18 tools use about 4,000 tokens of it before the first question. `tiresias mcp --local` is one tool and the same reply with parts left out. In our tests a 9B model with 4,096 tokens of context answered 6 of 6 page questions right through it, against 0 of 6 through the full server. Three reader faults found on the way are fixed for everyone: Wikipedia articles and several other sites had been reading as empty pages.

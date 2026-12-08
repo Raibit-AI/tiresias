@@ -18,7 +18,7 @@ import net from "node:net";
 import { Readable, pipeline } from "node:stream";
 import zlib from "node:zlib";
 import { callContext } from "./context.js";
-import { ConfigError, FetchError, SafetyError } from "./errors.js";
+import { ConfigError, FetchError, SafetyError, type ConnectionFailure } from "./errors.js";
 import { ENV_PHRASE, envMayLoosen } from "./confirm.js";
 import { HEAD_BYTES, RISK, classify, declaredName, mimeOf, namesOf, type FileFlag, type FileKind, type ReadAs, type Risk, type Verdict } from "./files.js";
 import { signingHeaders } from "./signing.js";
@@ -27,6 +27,25 @@ import { shutdownSignal } from "./lifetime.js";
 import { USER_AGENT } from "./types.js";
 
 export { FetchError, SafetyError } from "./errors.js";
+
+// Preserve only a fixed diagnostic category. Never infer it from untrusted error text.
+function connectionFailure(error: unknown): ConnectionFailure | undefined {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  switch (code) {
+    case "CERT_HAS_EXPIRED": case "CERT_NOT_YET_VALID": case "CERT_REVOKED":
+    case "DEPTH_ZERO_SELF_SIGNED_CERT": case "SELF_SIGNED_CERT_IN_CHAIN":
+    case "UNABLE_TO_GET_ISSUER_CERT": case "UNABLE_TO_GET_ISSUER_CERT_LOCALLY":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE": case "CERT_SIGNATURE_FAILURE":
+    case "ERR_TLS_CERT_ALTNAME_INVALID": case "INVALID_CA":
+      return "certificate";
+    case "ENOTFOUND": case "ENODATA": case "EAI_AGAIN": return "dns";
+    case "ETIMEDOUT": case "ESOCKETTIMEDOUT": return "timeout";
+    case "ECONNRESET": case "EPIPE": case "ERR_STREAM_PREMATURE_CLOSE": return "reset";
+    case "ECONNREFUSED": return "refused";
+    case "ENETUNREACH": case "EHOSTUNREACH": case "ENETDOWN": return "unreachable";
+    default: return undefined;
+  }
+}
 
 // W-23: ask for markdown first (Cloudflare's markdown for agents and similar), then HTML, then anything.
 export const ACCEPT = "text/markdown, text/html;q=0.9, */*;q=0.8";
@@ -126,6 +145,11 @@ export function redirectTarget(from: URL, status: number, location: string | und
   return next;
 }
 
+// RFC 9110 15.3.1/15.3.4: a GET's representation, possibly modified by a proxy.
+// Other successes can acknowledge work, carry no content, or require partial/delta
+// reconstruction. Keep those out of page reads; redirects keep their own rules above.
+export const isPageStatus = (status: number): boolean => status === 200 || status === 203;
+
 // Signed headers never go out on plain http (v0.5.1): a signature on http could be read and replayed by
 // anyone on the path. The one exception is the test suite's own loopback server.
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -220,9 +244,9 @@ async function resolvePublic(hostname: string): Promise<{ address: string; famil
   try {
     addrs = await dns.lookup(hostname, { all: true });
   } catch {
-    throw new FetchError("Could not resolve the host.", "network", hostname);
+    throw new FetchError("Could not resolve the host.", "network", hostname, "dns");
   }
-  if (!addrs.length) throw new FetchError("Could not resolve the host.", "network", hostname);
+  if (!addrs.length) throw new FetchError("Could not resolve the host.", "network", hostname, "dns");
   if (!allowPrivate()) {
     const bad = addrs.find((a) => isPrivateAddress(a.address));
     if (bad) throw new SafetyError(REFUSED_PRIVATE, `${hostname} -> ${bad.address}`);
@@ -388,7 +412,7 @@ export interface SafeFetchOptions {
   keepRaw?: boolean;
   // Rendering hands each redirect back to Chrome, so its URL and CORS rules see every hop.
   followRedirects?: boolean;
-  // W-20: hash a file response (status 200) up to its own cap instead of stopping at its first bytes.
+  // W-20: hash a file response (page status) up to its own cap instead of stopping at its first bytes.
   files?: FileOptions;
 }
 
@@ -614,7 +638,7 @@ async function readBody(msg: http.IncomingMessage, max: number, truncate: boolea
         throw signal.reason;
       }
       if (e instanceof FetchError) throw e;
-      throw new FetchError("The response could not be read (network or bad compression).", "network");
+      throw new FetchError("The response could not be read (network or bad compression).", "network", undefined, connectionFailure(e));
     }
   } catch (e) {
     intake?.drop();
@@ -895,7 +919,7 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
         if (ctl.signal.aborted) throw ctl.signal.reason;
         if (wire.over) throw new FetchError(WIRE_TEXT, "too_large");
         if (e instanceof SafetyError || e instanceof FetchError) throw e;
-        throw new FetchError("The network request failed.", "network", (e as Error).message);
+        throw new FetchError("The network request failed.", "network", (e as Error).message, connectionFailure(e));
       }
       const status = msg.statusCode ?? 0;
       const location = msg.headers.location;
@@ -936,8 +960,9 @@ export async function safeFetch(rawUrl: string, opts: SafeFetchOptions = {}): Pr
       const ct = msg.headers["content-type"] ?? null;
       const declared: Declared = { contentType: ct ?? "", names: namesOf(msg.headers["content-disposition"] ?? null, u.href) };
       const redirected = hop > 0;
-      // A read only ever reads a 200; a form's answer is any success (Codex round 58: a 201 is hashed too).
-      const files = status === 200 || (opts.submit && status >= 200 && status < 300) ? opts.files : undefined;
+      // Page reads and their file safety checks use the same statuses. A form's
+      // answer remains any success (Codex round 58: a 201 is hashed too).
+      const files = isPageStatus(status) || (opts.submit && status >= 200 && status < 300) ? opts.files : undefined;
       // W-20: a file the site says is over the file cap is not downloaded at all. A page that size was
       // never going to be read either, so it fails as too large, as before.
       // Any run of digits (leading zeroes included: Codex round 60); a huge one is simply over the cap.

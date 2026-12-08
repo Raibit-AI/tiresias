@@ -7,7 +7,7 @@
 // ours, and caps its size before parsing. Writes refuse in a private call (store.ts, fails closed).
 import fs from "node:fs";
 import path from "node:path";
-import { NOFOLLOW, NONBLOCK, PRIVATE_WRITE, PrivateWriteError, isPrivate, ownFile, randomTmp } from "./store.js";
+import { syncDirectory, NOFOLLOW, NONBLOCK, PRIVATE_WRITE, PrivateWriteError, isPrivate, ownFile, randomTmp } from "./store.js";
 
 export type ReadTrouble = "unreadable" | "too_large" | "damaged";
 
@@ -56,6 +56,7 @@ export function writeItem(dir: string, name: string, text: string, how: "create"
     }
     if (how === "create") fs.linkSync(tmp, file);
     else fs.renameSync(tmp, file);
+    syncDirectory(dir);
   } finally {
     fs.rmSync(tmp, { force: true }); // after a link the temp name is a second name; after a rename it is gone
   }
@@ -70,6 +71,9 @@ export function removeItem(dir: string, name: string): boolean {
   } catch {
     return false;
   }
-  if (st.isFile()) fs.rmSync(file, { force: true });
+  if (st.isFile()) {
+    fs.rmSync(file, { force: true });
+    syncDirectory(dir);
+  }
   return true;
 }

@@ -24,7 +24,9 @@ interface N {
   startIndex?: number | null;
 }
 
-export const MAX_LINKS = 100;
+// Bound retained link objects independently of DOM nodes and destination lengths.
+export const MAX_LINKS = 20_000;
+export const MAX_LINK_BYTES = 4 * 1024 * 1024; // serialized link array, including labels and punctuation
 export { MAX_NODES } from "./errors.js";
 import { MAX_NODES } from "./errors.js";
 export const MAX_BLOCK = 4000; // longest paragraph kept whole; longer ones are split
@@ -170,7 +172,7 @@ function visitorValue(v: unknown, key: string | undefined): boolean {
   return !!v && typeof v === "object" && !Array.isArray(v) && typeOf(v).some((t) => VISITOR_TYPES.has(schemaName(t)));
 }
 
-// v1.2: extraction and scoring agree about destinations, independently of the link-list cap.
+// v1.2: extraction and scoring agree about destinations.
 // Keep the overlong case separate so extraction can still report omitted URLs.
 function linkDestination(href: string | undefined, base: string): { url: string } | { tooLong: true } | null {
   if (!href) return null;
@@ -252,6 +254,7 @@ class Builder {
   links: LinkItem[] = [];
   parts: (string | number)[] = [];
   private byUrl = new Map<string, number>();
+  private linkBytes = 2; // []
   omitted = 0;
   private cur: Section | null = null;
   lists: { ordered: boolean; reversed?: boolean; n: number }[] = []; // W-22: the open lists, innermost last
@@ -400,7 +403,7 @@ class Builder {
     if (!this.cur) this.startTop();
     this.cur!.blocks.push({ text: m, marks: [] });
   }
-  // Returns the link number, or 0 if it is not a followable link or the cap is hit.
+  // Returns the link number, or 0 for a rejected link or a safety ceiling. Reply byte budgets page the kept list.
   link(href: string | undefined, text: string): number {
     const destination = linkDestination(href, this.base);
     if (!destination) return 0;
@@ -411,11 +414,17 @@ class Builder {
     const url = destination.url;
     const known = this.byUrl.get(url);
     if (known) return known;
-    if (this.links.length >= MAX_LINKS) return 0;
     const n = this.links.length + 1;
     const label = snippet(text, 0, 80);
+    const link = { n, url, text: label };
+    const cost = jsonBytes(link) + (this.links.length ? 1 : 0);
+    if (this.links.length >= MAX_LINKS || this.linkBytes + cost > MAX_LINK_BYTES) {
+      this.omitted++; // occurrences, including repeated destinations that were never kept
+      return 0;
+    }
+    this.linkBytes += cost;
     this.shield.scan(label, "link text");
-    this.links.push({ n, url, text: label });
+    this.links.push(link);
     this.byUrl.set(url, n);
     return n;
   }
@@ -680,6 +689,8 @@ function walk(root: N, b: Builder, headings?: HeadingText): void {
 function sourceHeadings(root: N, b: Builder): HeadingText {
   const shield = new Shield();
   shield.sheet = b.shield.sheet;
+  // This builder's flags are discarded. Scan only in the final walk, where findings and their order survive.
+  shield.scan = () => {};
   const reader = new Builder(shield, b.base);
   reader.visitorScopes = b.visitorScopes;
   reader.wrappers = b.wrappers;
@@ -842,6 +853,7 @@ function chooseMain(root: N, b: Builder): void {
 
 interface Found {
   title?: N;
+  has_script_element: boolean;
   headingVisitors: WeakSet<N>;
   base?: N;
   ld: { n: N; visitor: number }[];
@@ -853,7 +865,7 @@ interface Found {
 }
 
 function scanHead(root: N, scopes: VisitorScopes = new WeakMap(), source: WeakMap<Record<string, string>, SourceScope> = new WeakMap(), sheet?: HiddenSheet, headings?: HeadingText): Found {
-  const found: Found = { ld: [], links: [], metas: [], headingVisitors: new WeakSet() };
+  const found: Found = { has_script_element: false, ld: [], links: [], metas: [], headingVisitors: new WeakSet() };
   const stack = [{ n: root, visitor: 0, code: false, headingHidden: false }];
   let region: { level: number; container: object; start: number; end: number } | undefined;
   let count = 0;
@@ -861,6 +873,7 @@ function scanHead(root: N, scopes: VisitorScopes = new WeakMap(), source: WeakMa
     const item = stack.pop()!;
     const { n } = item;
     if (++count > MAX_NODES) throw new ComplexityError();
+    if (n.name === "script") found.has_script_element = true;
     if (region && (n.startIndex ?? -1) >= region.end) region = undefined;
     const code = item.code || n.name === "code" || n.name === "pre";
     const visitor = strongest(item.visitor, elementMark(n.attribs ?? {}, code, scopes));
@@ -1002,9 +1015,10 @@ function rawBlocks(text: string): Block[] {
 }
 
 // `keep`, when given, receives the forms WITH their hidden values (W-04 preview and submit only).
+// It also receives script-element evidence from the existing DOM walk, outside the cached page shape.
 // The parsed page itself, which may be cached, holds only the public listing.
 // `rendered` (v0.7 track 2): the HTML of a rendered page whose hidden elements the browser marked (inspect.ts).
-export function parseHtml(html: string, baseUrl: string, keep?: { forms?: FullForm[] }, rendered?: { mark: string; complete: boolean }): ParsedPage {
+export function parseHtml(html: string, baseUrl: string, keep?: { forms?: FullForm[]; has_script_element?: boolean }, rendered?: { mark: string; complete: boolean }): ParsedPage {
   const tree = parseDocument(html);
   const doc = tree.doc as unknown as N;
   const shield = new Shield();
@@ -1022,6 +1036,7 @@ export function parseHtml(html: string, baseUrl: string, keep?: { forms?: FullFo
     }
   }
   let found = scanHead(doc, visitorScopes, tree.source, shield.sheet);
+  if (keep) keep.has_script_element = found.has_script_element;
   let linkBase = baseUrl;
   try {
     const base = new URL(found.base?.attribs?.href ?? "", baseUrl);
@@ -1238,20 +1253,21 @@ function calendarEvents(text: string, page: ParsedPage, shield: Shield): void {
 
 // http(s) URLs written out in text, found with indexOf (linear). A URL ends at whitespace, a quote, an
 // angle bracket or a backslash (an escape in calendar text).
-function bareUrls(text: string): string[] {
-  const out: string[] = [];
+function* bareUrls(text: string): Generator<string> {
   let i = 0;
-  while (out.length < MAX_LINKS * 2) {
-    const a = text.indexOf("http://", i);
-    const c = text.indexOf("https://", i);
+  let a = -2, c = -2;
+  for (;;) {
+    // Remember the next match (and a missing scheme) so thousands of https URLs do not repeatedly
+    // scan the rest of the document looking for an http URL that is not there.
+    if (a !== -1 && a < i) a = text.indexOf("http://", i);
+    if (c !== -1 && c < i) c = text.indexOf("https://", i);
     const s = a === -1 ? c : c === -1 ? a : Math.min(a, c);
     if (s === -1) break;
     let e = s;
     while (e < text.length && !/[\s"'<>\\]/.test(text[e])) e++;
-    out.push(text.slice(s, e).replace(/[.,;:)]+$/, ""));
+    yield text.slice(s, e).replace(/[.,;:)]+$/, "");
     i = e;
   }
-  return out;
 }
 
 // CSV cells that start like a formula: =, +, -, @, a tab or a carriage return (inside quotes, the first
@@ -1366,6 +1382,16 @@ function mdHeading(line: string): { level: number; text: string } | null {
 export function parseMarkdown(text: string, baseUrl: string): ParsedPage {
   const shield = new Shield();
   const b = new Builder(shield, baseUrl);
+  // llms.txt is a directory: keep source addresses on each item (or paragraph), including in section reads.
+  // Append them after its clean text so inserting a URL cannot interrupt an aimed-at-an-AI pattern.
+  // Do this before block splitting and reply pagination so addresses count against their size limits.
+  const keepAddresses = /\/llms(?:-full)?\.txt$/.test(new URL(baseUrl).pathname);
+  let addresses: string[] = [];
+  const flush = () => {
+    if (addresses.length) b.parts.push(` (${addresses.join(", ")})`);
+    addresses = [];
+    b.flush();
+  };
   let title = "";
   // Find code before stripping comments or scanning links: everything in code is literal text.
   const prose = (raw: string) => {
@@ -1373,7 +1399,7 @@ export function parseMarkdown(text: string, baseUrl: string): ParsedPage {
     for (const line of clean.split("\n")) {
       const h = mdHeading(line);
       if (h) {
-        b.flush();
+        flush();
         // Keep link text only. Spans and labels are collected and joined ONCE (no copying per link).
         const pieces: string[] = [];
         let at = 0;
@@ -1388,24 +1414,34 @@ export function parseMarkdown(text: string, baseUrl: string): ParsedPage {
         continue;
       }
       if (!line.trim()) {
-        b.flush();
+        flush();
         continue;
       }
-      // [text](url): the text stays, the link gets a number shown beside it.
+      // [text](url): the text and number stay; llms directories also keep the source address at the end.
       let last = 0;
       for (const m of scanMdLinks(line)) {
+        // Retention keeps the address AS WRITTEN, including any fragment or URL-parser
+        // discarded characters. Bound that spelling too, before it can enter section text.
+        const rawTooLong = keepAddresses && m.href.length > MAX_URL;
+        if (rawTooLong) b.omitted++;
+        const n = rawTooLong ? 0 : b.link(m.href, m.text);
         b.parts.push(line.slice(last, m.start), m.text);
-        const n = b.link(m.href, m.text);
         if (n) b.parts.push(n);
+        if (keepAddresses && n) {
+          // Every appended source character is scanned, even after a paragraph or a list
+          // of addresses longer than Shield's per-string window. Each URL is <= MAX_URL.
+          shield.scan(m.href, "llms.txt address");
+          addresses.push(m.href);
+        }
         last = m.end;
       }
       b.parts.push(line.slice(last) + " ");
-      if (/^\s*[-*]\s/.test(line)) b.flush(); // one list item per block
+      if (/^\s*[-*]\s/.test(line)) flush(); // one list item per block
     }
   };
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let pending: string[] = [];
-  const flushProse = () => { prose(pending.join("\n")); pending = []; b.flush(); };
+  const flushProse = () => { prose(pending.join("\n")); pending = []; flush(); };
   for (let i = 0; i < lines.length; ) {
     const fence = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(lines[i]);
     const indented = /^( {4}|\t)/.test(lines[i]) && (i === 0 || !lines[i - 1].trim());
@@ -1649,7 +1685,8 @@ export interface Passage {
   heading: string;
   text: string; // exact extracted text, at most MAX_BLOCK characters
   score: number;
-  visitor?: Block["visitor"]; // W-39: the block's own mark (never sent as is: pipeline.ts takes it off)
+  visitor?: Block["visitor"]; // W-39: the heading and block's combined mark (pipeline.ts takes it off)
+  text_visitor?: Block["visitor"]; // The block alone, so withholding its heading cannot erase visitor text's mark.
 }
 
 // The label of the section Tiresias makes from a page's JSON-LD.
@@ -1676,7 +1713,7 @@ export function topPassages(p: ParsedPage, question: string, k = 5): Passage[] {
       for (const t of q) if (headTokens.has(t)) hits += 0.5; // a matching heading helps a little
       if (hits > 0) {
         const visitor = asLevel(strongest(s.visitor ?? 0, block.visitor ?? 0));
-        const passage: Passage = { section: s.n, heading: s.heading, text: block.text, score: Math.round((hits / q.size) * 100) / 100, ...(visitor ? { visitor } : {}) };
+        const passage: Passage = { section: s.n, heading: s.heading, text: block.text, score: Math.round((hits / q.size) * 100) / 100, ...(visitor ? { visitor } : {}), ...(block.visitor ? { text_visitor: block.visitor } : {}) };
         scored.push(passage);
         if (structured && block.text.length > STRUCTURED_COPY) copies.add(passage);
       }
