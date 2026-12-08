@@ -179,7 +179,8 @@ for (const interruption of ["abort", "deadline", "all abort"] as const) {
       }
       io.release();
       if (interruption !== "all abort") assert.deepEqual(await second, { signs: new Map([[passage, 1]]) }, "the waiter finishes from its original snapshot");
-      for (let n = 0; n < 20 && io.snapshots.size; n++) await new Promise<void>(r => setImmediate(r));
+      // The released read finishes on a worker thread, so wait by the real clock: Date.now and setTimeout are mocked here.
+      for (const end = performance.now() + 5000; io.snapshots.size && performance.now() < end;) await new Promise<void>(r => setImmediate(r));
       assert.equal(io.reads, 1, "the attack matrix is read by the same shared load exactly once");
       assert.equal(io.snapshots.size, 0, "every snapshot descriptor is closed");
       if (interruption === "all abort") {
